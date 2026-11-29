@@ -264,6 +264,21 @@
         return document.querySelector('.chat-messages-container');
     }
 
+    // Keep the first visible batch's layout origin on the device pixel grid
+    // as older messages grow above it. This does not pin a changing bubble height.
+    function alignHistoryPhase(root, { anchor, spacer }) {
+        if (anchor.parentElement !== root || spacer.parentElement !== root) return;
+        const dpr = root.ownerDocument.defaultView.devicePixelRatio || 1;
+        // Read the actual layout height, not the CSS value requested last time.
+        const current = spacer.getBoundingClientRect().height;
+        const above = anchor.getBoundingClientRect().top - root.getBoundingClientRect().top - current;
+        if (above <= 0) return;
+        const epsilon = 1 / 64;
+        const next = Math.max(0, Math.ceil((above - epsilon) * dpr) / dpr - above);
+        // Do not feed sub-layout-unit differences back into ResizeObserver.
+        if (Math.abs(next - current) > epsilon) spacer.style.height = `${next}px`;
+    }
+
     function getDistanceFromChatBottom(container) {
         return Math.max(0, container.scrollHeight - container.clientHeight - container.scrollTop);
     }
@@ -332,6 +347,7 @@
 
         const releaseFollow = () => {
             state.generation += 1;
+            state.userScrollActive = false;
             cancelPendingScroll();
             if (state.layoutFrameId) {
                 cancelAnimationFrame(state.layoutFrameId);
@@ -355,17 +371,43 @@
             // 不能当作“向下滚动”去结算，否则会冲掉刚才的向上解锁。
         }, { passive: true });
 
-        // 在已完成的消息里点展开类控件（工具行、折叠块、卡片内按钮）时，用户期望
+        const IN_PLACE_EXPAND_IGNORE_SELECTOR = [
+            '.vcp-tool-result-delete-btn',
+            '.vcp-tool-result-toggle-btn',
+            '.vcp-code-copy-button',
+            '.vcp-code-sideview-button',
+            '.code-copy-btn',
+            '.mermaid-viewer-btn',
+            '.chat-avatar',
+            '.message-avatar'
+        ].join(', ');
+        const IN_PLACE_EXPAND_TARGET_SELECTOR = [
+            'button',
+            'summary',
+            'details',
+            '[role="button"]',
+            '[role="tab"]',
+            '[aria-expanded]',
+            '.vcp-tool-summary',
+            '.vcp-tool-result-header',
+            '.vcp-thought-chain-header',
+            '.vcp-tool-result-truncated-notice'
+        ].join(', ');
+
+        // 在已完成的消息里点展开类控件（工具行、折叠块、传统卡片折叠头）时，用户期望
         // 被点的控件和上方内容不动、展开部分向下长。跟随开着时，内容增高会被下面的
         // ResizeObserver 补滚到底，把刚点的控件推出视口，所以点击时先释放跟随。
-        // 正在生成的消息不在此列，生成中仍保持跟随。
+        // 明确不展开内容的动作按钮（如复制代码、切换工具结果显隐、快捷发送）不打断跟随。
         const isInPlaceExpandTarget = (target) => {
             if (!target?.closest) return false;
             const messageItem = target.closest('.message-item');
             if (!messageItem || messageItem.classList.contains('streaming') || messageItem.classList.contains('thinking')) {
                 return false;
             }
-            return Boolean(target.closest('button, summary, details, [role="button"], [role="tab"], [aria-expanded]'));
+            if (target.closest(IN_PLACE_EXPAND_IGNORE_SELECTOR)) {
+                return false;
+            }
+            return Boolean(target.closest(IN_PLACE_EXPAND_TARGET_SELECTOR));
         };
 
         container.addEventListener('touchstart', markUserIntent, { passive: true });
@@ -430,8 +472,17 @@
         if (typeof ResizeObserverCtor === 'function') {
             const contentRoot = container.querySelector('#chatMessages') || container.firstElementChild || container;
             state.resizeObserver = new ResizeObserverCtor(() => {
-                if (!state.followBottom || state.layoutFrameId || !container.isConnected) return;
+                if (!state.followBottom || !container.isConnected) return;
                 const expectedGeneration = state.generation;
+                if (contentRoot._vcpHistoryPhase?.active) {
+                    if (state.layoutFrameId) {
+                        cancelAnimationFrame(state.layoutFrameId);
+                        state.layoutFrameId = 0;
+                    }
+                    uiHelperFunctions.scrollToBottom({ immediate: true, expectedGeneration });
+                    return;
+                }
+                if (state.layoutFrameId) return;
                 state.layoutFrameId = requestAnimationFrame(() => {
                     state.layoutFrameId = 0;
                     if (
@@ -567,8 +618,13 @@
                 return;
             }
 
+            const root = container.querySelector('#chatMessages');
+            const phase = root?._vcpHistoryPhase;
             state.programmatic = true;
-            container.scrollTop = Math.max(0, container.scrollHeight - container.clientHeight);
+            if (phase?.active) alignHistoryPhase(root, phase);
+            container.scrollTop = phase?.active
+                ? container.scrollHeight
+                : Math.max(0, container.scrollHeight - container.clientHeight);
             state.lastScrollTop = container.scrollTop;
             requestAnimationFrame(() => {
                 state.programmatic = false;

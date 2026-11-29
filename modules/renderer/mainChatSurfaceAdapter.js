@@ -14,7 +14,13 @@ function createStreamCapabilities(root, services, recovery) {
     const ownerDocument = root.ownerDocument;
     const reportError = services.reportError || console.error;
     return Object.freeze({
-        start: message => services.streamProjection.startStreamingMessage(message),
+        async start(message) {
+            const projected = await services.streamProjection.startStreamingMessage(message);
+            // Group replies arrive via IPC rather than the local send flow.
+            // Refresh the composer once the stream is registered.
+            services.notifySendStateChanged?.();
+            return projected;
+        },
         append: (messageId, chunk, context, operationId) => services.streamProjection.appendStreamChunk(messageId, chunk, context, operationId),
         projectTerminal: (messageId, finishReason, context, payload) => (
             services.streamProjection.projectStreamTerminal(messageId, finishReason, context, payload)
@@ -40,9 +46,16 @@ function createStreamCapabilities(root, services, recovery) {
             }
         },
         setPersistenceState(messageId, state, error = '') {
-            const messageItem = root.querySelector(`.message-item[data-message-id="${messageId}"]`);
+            const messageItem = root.querySelector(`.message-item[data-message-id="${messageId}"]`)
+                || ownerDocument.querySelector(`.message-item[data-message-id="${messageId}"]`);
             if (!messageItem) return;
             messageItem.dataset.vcpPersistenceState = state;
+            if (state === 'saved' || state === 'unsaved') {
+                delete messageItem.dataset.vcpTerminalPersisting;
+                if (typeof CustomEvent === 'function') {
+                    messageItem.dispatchEvent(new CustomEvent('vcp:persistence-settled', { detail: { state } }));
+                }
+            }
             if (state === 'unsaved') {
                 messageItem.dataset.vcpPersistenceError = String(error || '持久化失败');
                 messageItem.setAttribute('aria-label', '消息尚未保存');
