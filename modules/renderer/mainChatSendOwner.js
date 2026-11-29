@@ -14,8 +14,12 @@ export function createMainChatSendOwner({
     getChatManager,
     messageRenderer,
     notify,
+    hasDraft = () => false,
+    isGroupQueueActive = () => false,
+    clearGroupQueueActive = null,
 }) {
     const defaultButtonHtml = button?.innerHTML || '';
+    const composerCard = button?.closest?.('.chat-input-card');
     let disposed = false;
 
     const isContextCurrent = context => {
@@ -25,21 +29,23 @@ export function createMainChatSendOwner({
         return (context.groupId || context.agentId) === selected.id && context.topicId === topicId;
     };
 
-    const getInterruptibleMessage = () => {
-        const history = historyRef.get();
-        for (let index = history.length - 1; index >= 0; index--) {
-            const message = history[index];
-            if (!message || message.role !== 'assistant') continue;
-            const item = messagesRoot?.querySelector(`.message-item[data-message-id="${message.id}"]`);
-            const isStreaming = Boolean(item?.classList.contains('streaming'));
-            if ((item?.isConnected && message.isThinking === true) || isStreaming) {
-                return { ...message, isStreaming };
-            }
-        }
-
+    const getCurrentProjection = () => {
         const messageId = streamProjection?.getActiveStreamingMessageId?.();
-        const context = streamProjection?.getActiveStreamingContext?.();
-        if (!messageId || !isContextCurrent(context)) return null;
+        const context = messageId ? streamProjection?.getActiveStreamingContext?.() : null;
+        return { messageId, context };
+    };
+
+    const getInterruptibleMessage = ({ messageId, context } = getCurrentProjection()) => {
+        const history = historyRef.get();
+        if (!messageId || !isContextCurrent(context)) {
+            const item = messagesRoot?.querySelector('.message-item.assistant.streaming, .message-item.assistant.thinking, .message-item.streaming');
+            if (!item?.isConnected) return null;
+            const isStreaming = item.classList.contains('streaming');
+            const message = history.find(entry => entry?.role === 'assistant'
+                && (item.dataset?.messageId ? entry.id === item.dataset.messageId : entry.isThinking === true));
+            return message && (isStreaming || message.isThinking === true)
+                ? { ...message, isStreaming } : null;
+        }
         const existing = history.find(message => message?.id === messageId && message.role === 'assistant');
         if (existing) return { ...existing, isStreaming: true };
         const selected = selectedItemRef.get();
@@ -56,8 +62,19 @@ export function createMainChatSendOwner({
         };
     };
 
+    const getActiveGroupQueueScope = () => {
+        const selected = selectedItemRef.get();
+        const topicId = topicIdRef.get();
+        if (selected?.type !== 'group' || !selected.id || !topicId) return null;
+        return isGroupQueueActive(selected.id, topicId) === true
+            ? { groupId: selected.id, topicId }
+            : null;
+    };
+
     const update = () => {
         if (disposed || !button) return false;
+        const projection = getCurrentProjection();
+        composerCard?.classList.toggle('has-streaming-reply', Boolean(projection.messageId && isContextCurrent(projection.context)));
         const compacting = getChatManager()?.isContextCompacting?.() === true;
         button.classList.toggle('context-compacting', compacting);
         if (compacting) {
@@ -71,7 +88,9 @@ export function createMainChatSendOwner({
             return true;
         }
         if (button.dataset.mode === 'compacting') button.disabled = false;
-        const mode = getInterruptibleMessage() ? 'interrupt' : 'send';
+        const active = getInterruptibleMessage(projection);
+        const activeQueue = active ? null : getActiveGroupQueueScope();
+        const mode = (active || activeQueue) && !hasDraft() ? 'interrupt' : 'send';
         button.dataset.mode = mode;
         button.classList.toggle('interrupt-mode', mode === 'interrupt');
         // The send control is the main-chat composer status surface. Keep its
@@ -86,12 +105,49 @@ export function createMainChatSendOwner({
     };
 
     const interrupt = async () => {
+        if (disposed) return false;
         const activeMessage = getInterruptibleMessage();
-        if (!activeMessage || disposed) return false;
+        if (!activeMessage) {
+            const activeQueue = getActiveGroupQueueScope();
+            if (!activeQueue) return false;
+            const queueResult = typeof chatAPI?.interruptGroupChatQueue === 'function'
+                ? await chatAPI.interruptGroupChatQueue(activeQueue.groupId, activeQueue.topicId)
+                : { success: false, error: '群聊队列中止接口不可用。' };
+            if (disposed) return false;
+            clearGroupQueueActive?.(activeQueue.groupId, activeQueue.topicId);
+            update();
+            if (queueResult?.success) {
+                notify?.(queueResult.message || '已停止后续群聊队列。', 'success');
+                return true;
+            }
+            notify?.(`中止失败：${queueResult?.error || '未知错误'}`, 'error');
+            return false;
+        }
         const selected = selectedItemRef.get();
         const isGroup = activeMessage.isGroupMessage === true || selected?.type === 'group';
+        if (!isGroup) {
+            getChatManager()?.cancelStreamAdmissionRelay?.(activeMessage.id);
+            if (typeof chatAPI?.topicAdmissionCancelPending === 'function') {
+                // Send before awaiting network Stop; never infer target after an await.
+                const scope = {
+                    itemType: 'agent', itemId: activeMessage.context?.agentId || activeMessage.agentId || selected?.id,
+                    topicId: activeMessage.context?.topicId || activeMessage.topicId || topicIdRef.get(),
+                };
+                Promise.resolve(chatAPI.topicAdmissionCancelPending(scope)).then(cancellation => {
+                    if (!cancellation?.success) {
+                        throw new Error(cancellation?.error || cancellation?.code || '未知错误');
+                    }
+                }).catch(error => {
+                    if (!disposed) notify?.(`后续队列取消未确认：${error.message}`, 'error');
+                });
+            }
+        }
         let result = { success: false, error: '无法发送中止请求。' };
         if (isGroup) {
+            clearGroupQueueActive?.(
+                activeMessage.groupId || activeMessage.context?.groupId || selected?.id,
+                activeMessage.topicId || activeMessage.context?.topicId || topicIdRef.get()
+            );
             result = typeof chatAPI?.interruptGroupRequest === 'function'
                 ? await chatAPI.interruptGroupRequest(activeMessage.id)
                 : { success: false, error: '群聊中止接口不可用。' };
@@ -135,13 +191,14 @@ export function createMainChatSendOwner({
                 else notify?.('压缩结果正在保存，无法撤销已开始的写入。', 'info');
                 return cancelled === true;
             }
-            if (getInterruptibleMessage()) return interrupt();
+            if ((getInterruptibleMessage() || getActiveGroupQueueScope()) && !hasDraft()) return interrupt();
             await getChatManager()?.handleSendMessage?.();
             return true;
         },
         dispose() {
             if (disposed) return;
             disposed = true;
+            composerCard?.classList.remove('has-streaming-reply');
         },
     });
 }

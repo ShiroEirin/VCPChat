@@ -4,7 +4,9 @@ import { createVcpStreamBridge } from '../chat/vcpStreamBridge.js';
 import { createMainChatStreamConsumer } from './mainChatStreamConsumer.js';
 import { isSideChatChildTopicId } from '../chat/sideChatSessionService.js';
 
-function createStreamCapabilities(root, services) {
+import { createUnsavedReplyRecovery } from './unsavedReplyRecovery.js';
+
+function createStreamCapabilities(root, services, recovery) {
     const required = ['streamProjection', 'historyPersistence', 'messageRenderer', 'getSelection', 'getTopicId'];
     for (const name of required) {
         if (!services?.[name]) throw new TypeError(`MainChatSurfaceAdapter requires stream service: ${name}`);
@@ -17,7 +19,26 @@ function createStreamCapabilities(root, services) {
         projectTerminal: (messageId, finishReason, context, payload) => (
             services.streamProjection.projectStreamTerminal(messageId, finishReason, context, payload)
         ),
-        persistTerminal: projected => services.historyPersistence.commit(projected),
+        async persistTerminal(projected) {
+            try {
+                return await services.historyPersistence.commit(projected);
+            } catch (error) {
+                recovery.retain(projected, error);
+                const context = projected?.context;
+                if (context?.admissionToken && context.agentId && context.topicId) {
+                    try {
+                        const api = ownerDocument.defaultView?.chatAPI || ownerDocument.defaultView?.electronAPI;
+                        const receipt = await api.topicAdmissionUncertain({
+                            itemType: 'agent', itemId: context.agentId, topicId: context.topicId,
+                        }, context.admissionToken, error?.message || String(error));
+                        if (!receipt?.success) throw new Error(receipt?.error || receipt?.code || '保存待核实报告失败');
+                    } catch (diagnosticError) {
+                        reportError('[MainChatSurfaceAdapter] uncertain journal failed', diagnosticError);
+                    }
+                }
+                throw error;
+            }
+        },
         setPersistenceState(messageId, state, error = '') {
             const messageItem = root.querySelector(`.message-item[data-message-id="${messageId}"]`);
             if (!messageItem) return;
@@ -40,15 +61,48 @@ function createStreamCapabilities(root, services) {
                 : null;
             services.notifySendStateChanged?.({ ...value, event });
         },
-        onSettled(value) {
-            // 最终 outcome 发布后的幂等兜底，覆盖持久化失败等异常路径。
+        async onSettled(value) {
             services.chatManager?.abandonStreamContextCompaction?.(value);
             services.notifySendStateChanged?.(value);
+            if (value.event?.type !== 'failed') return;
+            const context = value.context;
+            if (!context?.admissionToken || !context.agentId || !context.topicId) return;
+            try {
+                const api = ownerDocument.defaultView?.chatAPI || ownerDocument.defaultView?.electronAPI;
+                const receipt = await api.topicAdmissionUncertain({
+                    itemType: 'agent', itemId: context.agentId, topicId: context.topicId,
+                }, context.admissionToken, '流式生成失败');
+                if (!receipt?.success && receipt?.code !== 'STALE_LEASE') {
+                    throw new Error(receipt?.error || receipt?.code || '失败清理未确认');
+                }
+            } catch (error) { reportError('[MainChatSurfaceAdapter] failure cleanup failed', error); }
         },
         reportError,
         async afterPersist({ terminal, finalized, context, messageId }) {
             const finalizedContext = finalized?.context || context;
             const finalizedContent = finalized?.content || terminal.fullResponse || '';
+            if (terminal.kind === 'failed' && finalizedContext?.admissionToken) {
+                services.chatManager?.cancelStreamAdmissionRelay?.(messageId);
+                const api = ownerDocument.defaultView?.chatAPI || ownerDocument.defaultView?.electronAPI;
+                const receipt = await api.topicAdmissionUncertain({
+                    itemType: 'agent', itemId: finalizedContext.agentId, topicId: finalizedContext.topicId,
+                }, finalizedContext.admissionToken, terminal.error?.message || terminal.error || '流式生成失败');
+                if (!receipt?.success && receipt?.code !== 'STALE_LEASE') {
+                    throw new Error(receipt?.error || receipt?.code || '失败清理未确认');
+                }
+            } else if (services.chatManager?.hasStreamAdmissionRelay?.(messageId)) {
+                await services.chatManager.finishStreamAdmissionRelay({
+                    messageId, context: finalizedContext,
+                });
+                return;
+            }
+            if (terminal.kind !== 'failed' && finalizedContext?.admissionToken) {
+                const api = ownerDocument.defaultView?.chatAPI || ownerDocument.defaultView?.electronAPI;
+                const release = await api.topicAdmissionRelease({
+                    itemType: 'agent', itemId: finalizedContext.agentId, topicId: finalizedContext.topicId,
+                }, finalizedContext.admissionToken, { saved: true });
+                if (!release?.success) throw new Error(release?.error || release?.code || '入场租约释放失败');
+            }
             const selected = services.getSelection();
             const relevant = finalizedContext
                 && selected
@@ -72,7 +126,8 @@ function createStreamCapabilities(root, services) {
                 if (result.status === 'rejected') reportError('[MainChatSurfaceAdapter] post-commit side effect failed', result.reason);
             });
         },
-        renderError({ event, context }) {
+        renderError({ event, context, messageId }) {
+            if (event.outcome?.persistence?.error && recovery.has(context, messageId)) return;
             const selected = services.getSelection();
             const relevant = context && selected
                 && (context.groupId ? context.groupId === selected.id : context.agentId === selected.id)
@@ -127,12 +182,16 @@ export function createMainChatSurfaceAdapter({
         ...renderDependencies,
         chatDomRenderer: surface.renderer,
         streamStartCapability: message => streamServices.streamProjection.startStreamingMessage(message),
+        cancelStreamAdmissionRelay: messageId => streamServices.chatManager?.cancelStreamAdmissionRelay?.(messageId),
+        cancelStreamCapability: (messageId, reason) => bridge.cancelOperation(messageId, reason),
     });
-    const streamCapabilities = createStreamCapabilities(root, streamServices);
+    const recovery = createUnsavedReplyRecovery(root, streamServices);
+    const streamCapabilities = createStreamCapabilities(root, streamServices, recovery);
     const bridge = createVcpStreamBridge({
         createConsumer: initialEvent => createMainChatStreamConsumer(initialEvent, {
             ...streamCapabilities,
             resolveProjection: messageId => streamRoutes.claim(messageId),
+            onStreamContextGrowth: value => streamServices.chatManager?.prepareStreamCompressionReady?.(value),
             onToolReturnBoundary: value => streamServices.chatManager?.checkStreamContextBudget?.({
                 ...value,
                 cancelStream: (messageId, reason) => bridge.cancelOperation(messageId, reason),
@@ -168,12 +227,14 @@ export function createMainChatSurfaceAdapter({
             return streamServices.streamProjection.startStreamingMessage(message, messageItem);
         },
         cancelStream(messageId, reason) { return disposed ? Promise.resolve(null) : bridge.cancelOperation(messageId, reason); },
+        disposeStream(messageId, reason) { return disposed ? Promise.resolve(false) : bridge.disposeOperation(messageId, reason); },
         async dispose() {
             if (disposed) return;
             disposed = true;
             ownerWindow?.removeEventListener?.('beforeunload', unloadHandler);
             streamRoutes.dispose();
             await bridge.dispose();
+            recovery.dispose();
             await surface.dispose();
             await onDispose?.();
         },

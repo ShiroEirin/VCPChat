@@ -1,4 +1,5 @@
 import { normalizeStreamChunk } from '../chat/contentRuntime.js';
+import { findToolReturnBoundary } from './toolReturnBoundary.js';
 
 const terminalTypes = new Set(['completed', 'failed', 'cancelled', 'discarded']);
 
@@ -9,9 +10,10 @@ const buildMessage = event => {
         role: 'assistant',
         name: context.agentName,
         agentId: context.agentId,
+        admissionToken: context.admissionToken,
         avatarUrl: context.avatarUrl,
         avatarColor: context.avatarColor,
-        content: event.type === 'agent_thinking' ? '思考中...' : '',
+        content: event.type === 'agent_thinking' ? '思考中' : '',
         timestamp: Date.now(),
         isThinking: event.type === 'agent_thinking',
         isGroupMessage: context.isGroupMessage || false,
@@ -30,7 +32,65 @@ export function createMainChatStreamConsumer(initialEvent, capabilities) {
     let preparedType = null;
     const projection = capabilities.resolveProjection?.(messageId) || null;
     let accumulatedText = '';
-    let checkedBoundaryCount = 0;
+    let checkedBoundary = 0;
+    let checkingBoundary = false;
+    let active = true;
+    let checkingDemand = false;
+    let demandVersion = 0;
+    let demandTimer = null;
+    let lastDemandCheck = -Infinity;
+
+    function deactivate() {
+        active = false;
+        clearTimeout(demandTimer);
+        demandTimer = null;
+    }
+
+    function checkDemand() {
+        if (!active || checkingDemand || demandTimer !== null || !capabilities.onStreamContextGrowth) return;
+        const delay = 100 - (Date.now() - lastDemandCheck);
+        if (delay > 0) {
+            demandTimer = setTimeout(() => {
+                demandTimer = null;
+                checkDemand();
+            }, delay);
+            return;
+        }
+        lastDemandCheck = Date.now();
+        checkingDemand = true;
+        const version = demandVersion;
+        Promise.resolve().then(() => {
+            if (!active) return;
+            return capabilities.onStreamContextGrowth({
+                messageId, context, text: accumulatedText, isActive: () => active,
+            });
+        }).catch(error => capabilities.reportError?.('[ContextCompaction] Ready check failed', error))
+            .finally(() => {
+                checkingDemand = false;
+                if (active && demandVersion !== version) checkDemand();
+            });
+    }
+
+    function checkToolReturn() {
+        if (!active || checkingBoundary || context.isGroupMessage || context.groupId) return;
+        const boundary = findToolReturnBoundary(accumulatedText);
+        if (!boundary || boundary <= checkedBoundary) return;
+        checkedBoundary = boundary;
+        checkingBoundary = true;
+        const isCurrentBoundary = () => active && findToolReturnBoundary(accumulatedText) === boundary;
+        Promise.resolve().then(() => {
+            if (!isCurrentBoundary()) return;
+            return capabilities.onToolReturnBoundary?.({
+                messageId, context, text: accumulatedText,
+                isActive: isCurrentBoundary,
+            });
+        }).catch(error => capabilities.reportError?.('[ContextCompaction] Boundary check failed', error))
+            .finally(() => {
+                checkingBoundary = false;
+                // 较慢的预算查询期间若又完整返回了一批工具，只检查最新安全点。
+                checkToolReturn();
+            });
+    }
 
     return Object.freeze({
         surfaceGeneration: capabilities.getSurfaceGeneration?.(),
@@ -44,6 +104,7 @@ export function createMainChatStreamConsumer(initialEvent, capabilities) {
         },
         consume(event) {
             const terminal = terminalTypes.has(event.type);
+            if (terminal) deactivate();
             if (projection?.suppressed) {
                 if (terminal) projection.settle?.({ event, finalized: event.outcome?.persistence?.value, context, messageId });
                 return;
@@ -51,15 +112,9 @@ export function createMainChatStreamConsumer(initialEvent, capabilities) {
             if (event.type === 'chunk') {
                 (projection?.append || capabilities.append)(messageId, event.text, context, operationId);
                 accumulatedText += event.text;
-                if (!context.isGroupMessage && !context.groupId) {
-                    const boundaries = accumulatedText.match(/^[ \t]*<<<\[END_ROLE_DIVIDE_USER\]>>>[ \t]*(?=\r?$)/gm) || [];
-                    if (boundaries.length > checkedBoundaryCount) {
-                        checkedBoundaryCount = boundaries.length;
-                        Promise.resolve(capabilities.onToolReturnBoundary?.({
-                            messageId, context, text: accumulatedText,
-                        })).catch(error => capabilities.reportError?.('[ContextCompaction] Boundary check failed', error));
-                    }
-                }
+                demandVersion += 1;
+                checkDemand();
+                checkToolReturn();
             }
             if (!terminal) return;
             const finalized = event.outcome?.persistence?.value;
@@ -69,7 +124,7 @@ export function createMainChatStreamConsumer(initialEvent, capabilities) {
                 context,
                 error: event.outcome?.transport?.error || event.outcome?.persistence?.error || null,
             });
-            if (event.type === 'failed') capabilities.renderError?.({ event, finalized, context });
+            if (event.type === 'failed') capabilities.renderError?.({ event, finalized, context, messageId });
             projection?.settle?.({ event, finalized, context, messageId, streamOperationId: operationId });
             const settledEvent = event.type === 'end'
                 ? { ...event, type: event.finish_reason === 'cancelled' ? 'cancelled' : 'completed' }
@@ -77,6 +132,7 @@ export function createMainChatStreamConsumer(initialEvent, capabilities) {
             capabilities.onSettled?.({ event: settledEvent, finalized, context, messageId });
         },
         async persist(value) {
+            deactivate();
             if (projection?.suppressed) return null;
             const terminal = value.terminal || {};
             if (terminal.phase === 'projection') {
@@ -124,6 +180,6 @@ export function createMainChatStreamConsumer(initialEvent, capabilities) {
             }
             return finalized;
         },
-        dispose() { projection?.release?.(); },
+        dispose() { deactivate(); projection?.release?.(); },
     });
 }
