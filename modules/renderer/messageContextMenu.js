@@ -455,7 +455,7 @@ function showContextMenu(event, messageItem, message) {
                     const currentTheme = ownerDocument.body.classList.contains('light-theme') ? 'light' : 'dark';
 
                     if (electronAPI && typeof electronAPI.openTextInNewWindow === 'function') {
-                        electronAPI.openTextInNewWindow(contentString, windowTitle, currentTheme);
+                        await electronAPI.openTextInNewWindow(contentString, windowTitle, currentTheme, result.assistantSegments);
                     }
                 } else {
                     console.error("获取原始消息内容失败:", result.error);
@@ -1346,7 +1346,7 @@ async function handleRegenerateResponseOwned(originalAssistantMessage, admission
             isGroupMessage: false,
             ...(admissionToken ? { admissionToken } : {}),
         };
-        const { messagesForVCP } = await assembleRequestMessages({
+        const { messagesForVCP, hostedNativeFc } = await assembleRequestMessages({
             electronAPI, tavernEngine: ownerWindow.TavernRulesEngine, agentConfig,
             history: historyForRegeneration, context,
             currentUserMessage: [...historyForRegeneration].reverse().find(msg => msg.role === 'user'),
@@ -1390,7 +1390,7 @@ async function handleRegenerateResponseOwned(originalAssistantMessage, admission
             modelConfigForVCP,
             regenerationThinkingMessage.id,
             false, // isGroupCall - legacy
-            context // Pass the correct context
+            hostedNativeFc ? { ...context, hostedNativeFc } : context
         );
 
         if (modelConfigForVCP.stream) {
