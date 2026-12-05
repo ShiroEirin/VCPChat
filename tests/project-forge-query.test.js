@@ -106,7 +106,7 @@ test('createPrimitives exposes six methods and only canonical host budgets', asy
     assert.equal(raised.maxTotalBytes, 16 * 1024 * 1024);
     assert.equal(DEFAULT_LIMITS.maxPrimitiveSteps, 64);
     assert.equal(DEFAULT_LIMITS.maxFileBytes, 256 * 1024);
-    assert.equal(DEFAULT_LIMITS.maxTotalBytes, 4 * 1024 * 1024);
+    assert.equal(DEFAULT_LIMITS.maxTotalBytes, 16 * 1024 * 1024);
 });
 
 test('q.files reuses workspace ignores and supports comma/brace globs', async (t) => {
@@ -591,4 +591,191 @@ test('runQuery returns a legal truncated frame instead of oversized raw output',
     assert.equal(value && value._truncated, true);
     assert.equal(typeof value.preview, 'string');
     assert.ok(value.totalBytes > 1024);
+});
+
+test('recursive brace glob supports wildcards, nesting, optional empty branch and malformed braces safely', async (t) => {
+    const root = await makeWorkspace(t);
+    await writeFile(root, 'root.js', 'const marker = "root";\r\nendHere\r\n');
+    await writeFile(root, 'modules/a/b.js', 'const marker = "nested";\n');
+    await writeFile(root, 'modules/a/c.mjs', 'const marker = "mjs";\n');
+    await writeFile(root, 'Groupmodules/g.js', 'const marker = "group";\n');
+    await writeFile(root, 'src/b/d/deep.js', 'const marker = "deep";\n');
+    await writeFile(root, 'foo.js', 'const marker = "foo";\n');
+    await writeFile(root, 'foo.test.js', 'const marker = "footest";\n');
+
+    const q = await createPrimitives({ root, indexer: makeIndexer() });
+
+    const rootAndModules = await q.files('{*.js,modules/**/*.js}');
+    assert.deepEqual(rootAndModules.map((f) => f.path), ['foo.js', 'foo.test.js', 'modules/a/b.js', 'root.js']);
+
+    const dualExt = await q.files('{modules,Groupmodules}/**/*.{js,mjs}');
+    assert.deepEqual(dualExt.map((f) => f.path), ['Groupmodules/g.js', 'modules/a/b.js', 'modules/a/c.mjs']);
+
+    const nestedBrace = await q.files('src/{a,b/{c,d}}/*.js');
+    assert.deepEqual(nestedBrace.map((f) => f.path), ['src/b/d/deep.js']);
+
+    const optionalBranch = await q.files('foo{,.test}.js');
+    assert.deepEqual(optionalBranch.map((f) => f.path), ['foo.js', 'foo.test.js']);
+
+    // 未闭合或空花括号不得抛正则语法错误
+    assert.deepEqual(await q.files('unclosed{*.js'), []);
+    assert.deepEqual(await q.files('empty{}.js'), []);
+
+    // Windows CRLF 文件上的行尾 $ 锚点必须被多行快筛无损命中
+    const crlfHits = await q.search('endHere$', { glob: '{*.js,modules/**/*.js}' });
+    assert.deepEqual(crlfHits.map((h) => [h.path, h.line]), [['root.js', 2]]);
+});
+
+test('runQuery exposes dual string/object q.files entries, path unwrapping and q.graph string/object forms', async (t) => {
+    const root = await makeWorkspace(t);
+    await writeFile(root, 'modules/a.js', 'function alpha() { return 1; }\n');
+    await writeFile(root, 'modules/b.js', 'function beta() { return 2; }\n');
+    await writeFile(root, 'other/c.js', 'function gamma() { return 3; }\n');
+    const indexer = makeIndexer({
+        symbols: [{ name: 'alpha', qualified: 'alpha', kind: 'function', start: 1, end: 1 }],
+        facts: {
+            files: [
+                { path: 'modules/a.js', kind: 'js', requires: [{ spec: './b.js', line: 1 }] },
+                { path: 'modules/b.js', kind: 'js' },
+                { path: 'other/c.js', kind: 'js' },
+            ],
+            scanned: 3,
+            parsed: 3,
+            truncated: false,
+        },
+    });
+
+    const result = await runQuery({
+        root,
+        indexer,
+        code: `
+            const all = await q.files('**/*');
+            const modFiles = all.filter(f => f.startsWith('modules/') && f.endsWith('.js'));
+            const first = modFiles[0];
+            const readByObj = await q.read(first);
+            const readByTemplate = await q.read(\`\${first}:1-1\`);
+            const outlineByObj = await q.outline(first);
+            const gStr = await q.graph('modules/*.js');
+            const gObj = await q.graph({ glob: 'modules/*.js' });
+            return {
+                rawEntry: first,
+                splitLen: first.split('/').length,
+                regexMatch: /modules\\/a\\.js$/.test(first),
+                readEqual: readByObj.trim() === readByTemplate.trim(),
+                outlineCount: outlineByObj.length,
+                gStrFiles: gStr.files(),
+                gObjFiles: gObj.files(),
+                depsByObj: gStr.depsOf(first).map(d => d.path),
+            };
+        `,
+    });
+
+    assert.deepEqual(result.rawEntry, { path: 'modules/a.js', size: 'function alpha() { return 1; }\n'.length });
+    assert.equal(result.splitLen, 2);
+    assert.equal(result.regexMatch, true);
+    assert.equal(result.readEqual, true);
+    assert.equal(result.outlineCount, 1);
+    assert.deepEqual(result.gStrFiles, ['modules/a.js', 'modules/b.js']);
+    assert.deepEqual(result.gObjFiles, ['modules/a.js', 'modules/b.js']);
+    assert.deepEqual(result.depsByObj, ['modules/b.js']);
+
+    await assert.rejects(
+        runQuery({ root, indexer, code: 'return await q.graph(123);' }),
+        /options must be a glob string or an object/,
+    );
+});
+
+test('q.search diagnostics report skipped large files and budget error guides to CodeSearcher family plugins', async (t) => {
+    const root = await makeWorkspace(t);
+    await writeFile(root, 'a.txt', `needle ${'a'.repeat(50)}\n`);
+    await writeFile(root, 'b.txt', `needle ${'b'.repeat(50)}\n`);
+    await writeFile(root, 'huge.txt', `needle ${'h'.repeat(300)}\n`);
+
+    const q = await createPrimitives({
+        root,
+        indexer: makeIndexer(),
+        limits: { maxFileBytes: 120, maxTotalBytes: 90, maxSearchResults: 10 },
+    });
+    await assert.rejects(
+        q.search('needle'),
+        (error) => error &&
+            error.code === 'QUERY_READ_BUDGET_EXCEEDED' &&
+            /cumulative read budget 90 bytes exceeded/.test(error.message) &&
+            /工程共索引 3 个文件/.test(error.message) &&
+            /CodeSearcher 系列插件/.test(error.message),
+    );
+    const diag = q.getDiagnostics();
+    assert.equal(diag.workspaceTotalFiles, 3);
+    assert.equal(diag.searches.length, 1);
+    assert.equal(diag.searches[0].budgetExceeded, true);
+});
+
+test('orthogonal read/search budgets deduplicate repeated searches, clip minified lines, and clear on dispose()', async (t) => {
+    const root = await makeWorkspace(t);
+    for (let i = 0; i < 6; i += 1) {
+        await writeFile(root, `mod/f${i}.js`, `// padding ${'x'.repeat(20 * 1024)}\nconst token_${i} = "HIT_${i}";\n`);
+    }
+    await writeFile(root, 'mod/mid-390k.js', `${'a'.repeat(390 * 1024)}\nconst bigSourceHit = "MID_OK";\n`);
+    await writeFile(root, 'mod/minified.js', `${'z'.repeat(2500)}NEEDLE_IN_MINIFIED${'w'.repeat(2500)}\n`);
+
+    const q = await createPrimitives({ root, indexer: makeIndexer(), cacheScan: true });
+    // 同目录连续搜索 6 次：唯一文件计费仅计 1 遍，后 5 次全走热缓存，且绝不扣减 q.read 载荷预算
+    for (let i = 0; i < 6; i += 1) {
+        const hits = await q.search(`HIT_${i}`, { glob: 'mod/**/*.js' });
+        assert.equal(hits.length, 1);
+        assert.equal(hits[0].path, `mod/f${i}.js`);
+    }
+    // 390 KiB 源码文件（>256 KiB 且 <=1 MiB）可被 q.search 正常检出
+    const midHits = await q.search('MID_OK', { glob: 'mod/**/*.js' });
+    assert.deepEqual(midHits.map((h) => h.path), ['mod/mid-390k.js']);
+
+    // 超长 minified 单行命中必须围绕匹配点截断，防止撑爆 IPC 帧
+    const miniHits = await q.search('NEEDLE_IN_MINIFIED', { glob: 'mod/minified.js' });
+    assert.equal(miniHits.length, 1);
+    assert.match(miniHits[0].text, /NEEDLE_IN_MINIFIED/);
+    assert.match(miniHits[0].text, /已截取匹配窗口/);
+    assert.ok(miniHits[0].text.length < 1100);
+
+    // 验证载荷池与扫描池完全正交：8 次搜索后 totalBytesUsed 依然为 0
+    const beforeDispose = q.getDiagnostics();
+    assert.equal(beforeDispose.totalBytesUsed, 0);
+    assert.equal(beforeDispose.uniqueSearchFiles, 8);
+    assert.ok(beforeDispose.searchBytesUsed < 1024 * 1024);
+    assert.ok(beforeDispose.searches.slice(1, 6).every((s) => s.diskReads === 0 && s.cacheHits >= 6));
+    assert.ok(beforeDispose.searchCacheBytes > 0);
+
+    // dispose() 钩子必须彻底清零缓存与去重账本
+    q.dispose();
+    const afterDispose = q.getDiagnostics();
+    assert.equal(afterDispose.uniqueSearchFiles, 0);
+    assert.equal(afterDispose.searchCacheBytes, 0);
+});
+
+test('runQuery supports repeated overlapping q.search across the same files without draining q.read budget', async (t) => {
+    const root = await makeWorkspace(t);
+    for (let i = 0; i < 5; i += 1) {
+        await writeFile(root, `src/s${i}.js`, `const marker_${i} = ${i};\n${'x'.repeat(30 * 1024)}\n`);
+    }
+    let diag = null;
+    const value = await runQuery({
+        root,
+        indexer: makeIndexer(),
+        onDiagnostics: (d) => { diag = d; },
+        code: `
+            const h0 = await q.search('marker_0', { glob: 'src/**/*.js' });
+            const h1 = await q.search('marker_1', { glob: 'src/**/*.js' });
+            const h2 = await q.search('marker_2', { glob: 'src/**/*.js' });
+            const h3 = await q.search('marker_3', { glob: 'src/**/*.js' });
+            const h4 = await q.search('marker_4', { glob: 'src/**/*.js' });
+            const slice = await q.read('src/s0.js:1-1');
+            return { counts: [h0.length, h1.length, h2.length, h3.length, h4.length], slice };
+        `,
+    });
+    assert.deepEqual(value.counts, [1, 1, 1, 1, 1]);
+    assert.equal(value.slice, 'const marker_0 = 0;');
+    assert.equal(diag.uniqueSearchFiles, 5);
+    assert.equal(diag.totalBytesUsed, Buffer.byteLength('const marker_0 = 0;', 'utf8'));
+    assert.equal(diag.searches[0].diskReads, 5);
+    assert.equal(diag.searches[4].diskReads, 0);
+    assert.equal(diag.searches[4].cacheHits, 5);
 });

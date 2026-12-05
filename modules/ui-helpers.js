@@ -656,6 +656,36 @@
         return true;
     };
 
+    function isTextareaHiddenFromLayout(textarea, getStyle) {
+        let node = textarea;
+        while (node && node.nodeType === 1) {
+            if (node.hidden === true || node.style?.display === 'none') return true;
+            if (getStyle && getStyle(node)?.display === 'none') return true;
+            node = node.parentElement;
+        }
+        return false;
+    }
+
+    function ensureTextareaResizeObserver(textarea, state, win) {
+        if (state.observer) return;
+        const ResizeObserverCtor = win?.ResizeObserver || (typeof ResizeObserver === 'function' ? ResizeObserver : null);
+        if (typeof ResizeObserverCtor !== 'function') return;
+        const observer = new ResizeObserverCtor(() => {
+            if (!textarea.isConnected) {
+                observer.disconnect();
+                state.observer = null;
+                return;
+            }
+            const width = Math.round(Number(textarea.offsetWidth) || 0);
+            if (width <= 0) return;
+            if (state.pendingWhenVisible || state.lastOffsetWidth === 0 || state.lastOffsetWidth !== width) {
+                uiHelperFunctions.autoResizeTextarea(textarea);
+            }
+        });
+        state.observer = observer;
+        observer.observe(textarea);
+    }
+
     /**
      * Automatically resizes a textarea to fit its content.
      * Repeated calls in the same frame are coalesced to avoid write-read-write layout thrashing.
@@ -664,21 +694,41 @@
     uiHelperFunctions.autoResizeTextarea = function(textarea) {
         if (!textarea) return;
 
+        const win = textarea.ownerDocument?.defaultView || (typeof window !== 'undefined' ? window : null);
+        const getStyle = typeof win?.getComputedStyle === 'function'
+            ? win.getComputedStyle.bind(win)
+            : (typeof getComputedStyle === 'function' ? getComputedStyle : null);
+        const scheduleFrame = typeof win?.requestAnimationFrame === 'function'
+            ? win.requestAnimationFrame.bind(win)
+            : (typeof requestAnimationFrame === 'function' ? requestAnimationFrame : (cb) => setTimeout(cb, 0));
+
         let state = textareaResizeStates.get(textarea);
         if (!state) {
-            state = { frameId: 0, lastHeight: null };
+            state = { frameId: 0, lastHeight: null, lastOffsetWidth: 0, pendingWhenVisible: false, observer: null };
             textareaResizeStates.set(textarea, state);
         }
+        ensureTextareaResizeObserver(textarea, state, win);
         if (state.frameId) return;
 
-        state.frameId = requestAnimationFrame(() => {
+        state.frameId = scheduleFrame(() => {
             state.frameId = 0;
-            if (!textarea.isConnected) return;
+            if (!textarea.isConnected) {
+                state.observer?.disconnect();
+                state.observer = null;
+                return;
+            }
+
+            // 当主聊天容器处于 display: none（如切换至顶栏内嵌应用标签页或 Launchpad）时，
+            // scrollHeight 恒为 0。此时保留原内联高度并标记挂起，待恢复可见后自动重算。
+            if (isTextareaHiddenFromLayout(textarea, getStyle)) {
+                state.pendingWhenVisible = true;
+                return;
+            }
 
             // 🟢 视口锚定守护：找到向上最近的滚动容器，记录当前的 scrollTop
             const scrollContainer = textarea.closest?.('.chat-messages-container')
                 || textarea.closest?.('.sidebar-list-scroll')
-                || (textarea.parentElement && getComputedStyle(textarea.parentElement).overflowY !== 'visible' ? textarea.parentElement : null);
+                || (textarea.parentElement && getStyle && getStyle(textarea.parentElement).overflowY !== 'visible' ? textarea.parentElement : null);
             const savedScrollTop = scrollContainer ? scrollContainer.scrollTop : null;
 
             // 避免父级发生高度瞬间崩塌（利用父级临时 minHeight 或当前 clientHeight 撑住）
@@ -690,11 +740,25 @@
                 parent.style.minHeight = `${parent.clientHeight}px`;
             }
 
+            const previousInlineHeight = textarea.style.height;
             textarea.style.height = 'auto';
-            const computed = getComputedStyle(textarea);
-            const maxHeight = parseFloat(computed.maxHeight);
-            const minHeight = parseFloat(computed.minHeight) || 0;
+            const computed = getStyle ? getStyle(textarea) : null;
+            const maxHeight = computed ? parseFloat(computed.maxHeight) : NaN;
+            const minHeight = (computed ? parseFloat(computed.minHeight) : 0) || 0;
             const measuredHeight = textarea.scrollHeight;
+
+            if (measuredHeight <= 0 && textarea.value && textarea.value.length > 0) {
+                textarea.style.height = previousInlineHeight;
+                if (parent && currentHeight > 0) {
+                    parent.style.minHeight = originalParentMinHeight;
+                }
+                if (scrollContainer && savedScrollTop !== null && scrollContainer.scrollTop !== savedScrollTop) {
+                    scrollContainer.scrollTop = savedScrollTop;
+                }
+                state.pendingWhenVisible = true;
+                return;
+            }
+
             const nextHeight = Math.max(
                 minHeight,
                 Number.isFinite(maxHeight) ? Math.min(measuredHeight, maxHeight) : measuredHeight
@@ -705,6 +769,12 @@
                 state.lastHeight = nextHeight;
             } else {
                 textarea.style.height = `${state.lastHeight}px`;
+            }
+
+            state.pendingWhenVisible = false;
+            const measuredOffsetWidth = Math.round(Number(textarea.offsetWidth) || 0);
+            if (measuredOffsetWidth > 0) {
+                state.lastOffsetWidth = measuredOffsetWidth;
             }
 
             // 恢复父级 minHeight
@@ -1070,8 +1140,9 @@
      * @param {Array} attachedFiles Array of attached file objects.
      * @param {HTMLElement} attachmentPreviewArea The preview area element.
      * @param {function(number): boolean} [removeAttachmentAt] Owner command for immutable attachment state.
+     * @param {object} [options] Optional preview handlers (e.g. onOpenAttachment).
      */
-    uiHelperFunctions.updateAttachmentPreview = function(attachedFiles, attachmentPreviewArea, removeAttachmentAt = null) {
+    uiHelperFunctions.updateAttachmentPreview = function(attachedFiles, attachmentPreviewArea, removeAttachmentAt = null, options = null) {
         if (!attachmentPreviewArea) {
             console.error('[UI Helper] updateAttachmentPreview: attachmentPreviewArea is null or undefined!');
             return;
@@ -1096,14 +1167,61 @@
             const hasImageFrames = (af._fileManagerData?.imageFrames?.length > 0) || (af.imageFrames?.length > 0);
             const isScannedPdf = isPdf && (pdfMeta?.isScanned === true || hasImageFrames);
 
+            const isLiveRef = af.isLiveReference === true || af._fileManagerData?.isLiveReference === true;
+            const liveSourcePath = af._fileManagerData?.sourcePath || '';
+            const isBinarySkipped = af._fileManagerData?.binarySkipped === true;
+
             let previewTitle = af.originalName || af.file.name;
-            if (isScannedPdf) {
+            if (isLiveRef) {
+                const modeNote = isBinarySkipped ? '源文件链路·二进制仅路径引用' : '源文件实时引用';
+                previewTitle += liveSourcePath ? ` (${modeNote}: ${liveSourcePath})` : ` (${modeNote})`;
+            } else if (isScannedPdf) {
                 const pages = pdfMeta?.totalPages || af._fileManagerData?.imageFrames?.length || af.imageFrames?.length;
                 previewTitle += pages ? ` (扫描版PDF·共${pages}页已转图像)` : ` (扫描版PDF·已转图像)`;
             } else if (isPdf && pdfMeta?.totalPages) {
                 previewTitle += ` (PDF·共${pdfMeta.totalPages}页)`;
             }
-            prevDiv.title = previewTitle;
+            prevDiv.title = `${previewTitle} · 点击预览或编辑`;
+            prevDiv.setAttribute('role', 'button');
+            prevDiv.tabIndex = 0;
+            const handleOpenPreviewAttachment = (event) => {
+                if (event?.target?.closest?.('.file-preview-remove-btn')) return;
+                event?.preventDefault?.();
+                event?.stopPropagation?.();
+                if (typeof options?.onOpenAttachment === 'function') {
+                    options.onOpenAttachment(af, index);
+                    return;
+                }
+                const editHelper = globalThis.VCPAttachmentEditHelper;
+                const ownerDoc = attachmentPreviewArea.ownerDocument || document;
+                const currentTheme = ownerDoc?.body?.classList?.contains('light-theme') ? 'light' : 'dark';
+                if (fileType.startsWith('image/')) {
+                    if (editHelper?.openImageAttachment) {
+                        editHelper.openImageAttachment({
+                            attachment: af,
+                            targetKind: 'composer',
+                            attachmentIndex: index,
+                            theme: currentTheme,
+                            uiHelper: uiHelperFunctions,
+                        });
+                        return;
+                    }
+                } else if (editHelper?.openFileAttachment) {
+                    editHelper.openFileAttachment({
+                        attachment: af,
+                        targetKind: 'composer',
+                        attachmentIndex: index,
+                        uiHelper: uiHelperFunctions,
+                        doc: ownerDoc,
+                    });
+                }
+            };
+            prevDiv.addEventListener('click', handleOpenPreviewAttachment);
+            prevDiv.addEventListener('keydown', (event) => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                    handleOpenPreviewAttachment(event);
+                }
+            });
     
             if (fileType.startsWith('image/')) {
                 const thumbnailImg = document.createElement('img');
@@ -1330,9 +1448,10 @@
      * @param {string} [confirmText='确定'] - 确认按钮文字
      * @param {string} [cancelText='取消'] - 取消按钮文字
      * @param {boolean} [isDanger=false] - 是否为危险操作（红色确认按钮）
+     * @param {object} [options] - 附加提示选项（如 warningTitle, warningItems）
      * @returns {Promise<boolean>} - 用户点击确认返回 true，取消返回 false
      */
-    uiHelperFunctions.showConfirmDialog = function(message, title = '确认', confirmText = '确定', cancelText = '取消', isDanger = false) {
+    uiHelperFunctions.showConfirmDialog = function(message, title = '确认', confirmText = '确定', cancelText = '取消', isDanger = false, options = null) {
         return new Promise((resolve) => {
             const previousFocus = document.activeElement;
             // 创建模态框容器
@@ -1360,6 +1479,54 @@
             messageEl.className = 'confirm-dialog-message';
             messageEl.textContent = message;
             dialog.appendChild(messageEl);
+
+            if (Array.isArray(options?.warningItems) && options.warningItems.length > 0) {
+                const warningBox = document.createElement('div');
+                warningBox.className = 'confirm-dialog-warning-box';
+                if (options.warningTitle) {
+                    const warningHeading = document.createElement('div');
+                    warningHeading.className = 'confirm-dialog-warning-heading';
+                    warningHeading.textContent = options.warningTitle;
+                    warningBox.appendChild(warningHeading);
+                }
+                const list = document.createElement('ul');
+                list.className = 'confirm-dialog-warning-list';
+                options.warningItems.forEach((item) => {
+                    const li = document.createElement('li');
+                    li.className = 'confirm-dialog-warning-item';
+
+                    const header = document.createElement('div');
+                    header.className = 'confirm-dialog-warning-item-header';
+                    if (item?.color) {
+                        const dot = document.createElement('span');
+                        dot.className = 'confirm-dialog-warning-dot';
+                        dot.style.setProperty('--topic-warning-color', item.color);
+                        header.appendChild(dot);
+                    }
+                    const nameSpan = document.createElement('span');
+                    nameSpan.className = 'confirm-dialog-warning-name';
+                    nameSpan.textContent = item?.name || '未命名话题';
+                    header.appendChild(nameSpan);
+
+                    if (item?.label) {
+                        const labelSpan = document.createElement('span');
+                        labelSpan.className = 'confirm-dialog-warning-label';
+                        labelSpan.textContent = item.label;
+                        header.appendChild(labelSpan);
+                    }
+                    li.appendChild(header);
+
+                    if (item?.note) {
+                        const noteDiv = document.createElement('div');
+                        noteDiv.className = 'confirm-dialog-warning-note';
+                        noteDiv.textContent = item.note;
+                        li.appendChild(noteDiv);
+                    }
+                    list.appendChild(li);
+                });
+                warningBox.appendChild(list);
+                dialog.appendChild(warningBox);
+            }
             
             // 按钮容器
             const buttonsEl = document.createElement('div');

@@ -64,7 +64,7 @@ function legacyCollect({ doc, currentSettings, settingsManager, getAppearance, n
         userAvatarBorderColor: getElementById('userAvatarBorderColor')?.value || '#3d5a80',
         userNameTextColor: getElementById('userNameTextColor')?.value || '#ffffff',
         userUseThemeColorsInChat: getElementById('userUseThemeColorsInChat')?.checked || false,
-        continueWritingPrompt: getElementById('continueWritingPrompt').value.trim() || '请继续',
+        continueWritingPrompt: getElementById('continueWritingPrompt').value.trim() || '[系统提示:] 请继续。若当前已无值得继续推进的任务或话题，请输出 [[Flowlock::Stop]] 关闭心流锁心跳。',
         flowlockContinueDelay: parseInt(getElementById('flowlockContinueDelay').value, 10) || 5,
         enableMiddleClickQuickAction: getElementById('enableMiddleClickQuickAction').checked,
         middleClickQuickAction: getElementById('middleClickQuickAction').value,
@@ -73,6 +73,8 @@ function legacyCollect({ doc, currentSettings, settingsManager, getAppearance, n
         enableRegenerateConfirmation: getElementById('enableRegenerateConfirmation').checked,
         vcpServerUrl: settingsManager.completeVcpUrl(getElementById('vcpServerUrl').value.trim()),
         vcpApiKey: getElementById('vcpApiKey').value,
+        vcpToolKey: getElementById('vcpToolKey').value.trim(),
+        vcpToolUrl: getElementById('vcpToolUrl').value.trim(),
         jevEnabled: getElementById('jevEnabled').checked,
         jevProvider: ['typesafe', 'openrouter'].includes(getElementById('jevProvider').value)
             ? getElementById('jevProvider').value
@@ -92,6 +94,7 @@ function legacyCollect({ doc, currentSettings, settingsManager, getAppearance, n
         vcpLogUrl: getElementById('vcpLogUrl').value.trim(),
         vcpLogKey: getElementById('vcpLogKey').value.trim(),
         topicSummaryModel: getElementById('topicSummaryModel').value.trim(),
+        inputOptimizationModel: getElementById('inputOptimizationModel').value.trim(),
         networkNotesPaths: networkNotesPaths,
         sidebarWidth: currentSettings.sidebarWidth,
         notificationsSidebarWidth: currentSettings.notificationsSidebarWidth,
@@ -255,7 +258,7 @@ function fillFormRandomly(form, rng) {
     const inputs = form.querySelectorAll('input, textarea, select');
     for (const control of inputs) {
         // The new fields are covered separately; preserve the historical seed sequence.
-        if (['contextCompactionFallbackModel', 'mermaidRepairModel', 'inputOptimizationModel', 'musicLyricsTranslateModel', 'desktopWidgetModel', 'gpuPreference'].includes(control.id)) continue;
+        if (['contextCompactionFallbackModel', 'mermaidRepairModel', 'enableInputOptimization', 'inputOptimizationModel', 'musicLyricsTranslateModel', 'desktopWidgetModel', 'gpuPreference'].includes(control.id)) continue;
         const type = control.type;
         if (type === 'file' || type === 'button' || type === 'submit' || control.disabled) continue;
         if (type === 'checkbox') {
@@ -321,11 +324,24 @@ function historicalPayload(payload) {
     delete profile.toolBubbleMotion;
     const historical = {...payload, appearanceProfile: profile};
     delete historical.gpuPreference;
-    for (const key of ['mermaidRepairModel', 'inputOptimizationModel', 'musicLyricsTranslateModel', 'desktopWidgetModel', 'enableContextCompaction', 'contextCompactionModel', 'contextCompactionFallbackModel', 'contextCompactionPrompt', 'contextCompactionSendPrompt', 'contextCompactionMainPrompt']) {
+    delete historical.showTopbarWeather;
+    for (const key of ['mermaidRepairModel', 'enableInputOptimization', 'musicLyricsTranslateModel', 'desktopWidgetModel', 'enableContextCompaction', 'contextCompactionModel', 'contextCompactionFallbackModel', 'contextCompactionPrompt', 'contextCompactionSendPrompt', 'contextCompactionMainPrompt']) {
         delete historical[key];
     }
     return historical;
 }
+
+test('顶栏天气默认开启，且关闭可以回填和保存', () => {
+    const isolated = new JSDOM('<form></form>').window.document;
+    const form = isolated.querySelector('form');
+    const sections = schemaSurfaceSections().filter(section => section.key === 'appearance-settings');
+    form.append(...renderSchemaSection(sections[0], isolated));
+    const control = form.querySelector('#showTopbarWeather');
+    assert.equal(control.checked, true);
+    applySettings(sections, form, { showTopbarWeather: false });
+    assert.equal(control.checked, false);
+    assert.equal(collectSettings(sections, { ...makeScope(baseCurrentSettings()), doc: isolated, form }).showTopbarWeather, false);
+});
 
 test('金测：随机灌值五轮，新收集器与旧收集器载荷逐键等价', () => {
     for (const seed of [11, 2024, 33333, 777777, 909090909]) {
@@ -550,4 +566,12 @@ test('外语歌词翻译模型与 V桌面挂件默认模型默认留空并按 tr
     const payload = collectSettings(schemaSurfaceSections(), { form, ...makeScope(baseCurrentSettings()) });
     assert.equal(payload.musicLyricsTranslateModel, 'gemini-3.1-pro');
     assert.equal(payload.desktopWidgetModel, 'gemini-2.5-flash');
+});
+
+test('输入优化开关关闭时仍独立保存已选模型', () => {
+    form.querySelector('#enableInputOptimization').checked = false;
+    form.querySelector('#inputOptimizationModel').value = '  polish-model  ';
+    const payload = collectSettings(schemaSurfaceSections(), { form, ...makeScope(baseCurrentSettings()) });
+    assert.equal(payload.enableInputOptimization, false);
+    assert.equal(payload.inputOptimizationModel, 'polish-model');
 });

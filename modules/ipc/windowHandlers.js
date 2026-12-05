@@ -54,10 +54,28 @@ const cleanupExpiredImagePayloads = () => {
     }
 };
 
-function initialize(mainWindow, openChildWindows) {
+function initialize(mainWindow, openChildWindows, options = {}) {
     if (ipcHandlersRegistered) {
         return;
     }
+
+    const hasActiveMainChatWork = typeof options?.hasActiveMainChatWork === 'function'
+        ? options.hasActiveMainChatWork
+        : () => false;
+
+    const getMainWindow = options.getMainWindow || (() => mainWindow);
+    const isDesktopWindowAlive = () => {
+        const desktopWindow = require('./desktopHandlers').getDesktopWindow();
+        return Boolean(desktopWindow && !desktopWindow.isDestroyed());
+    };
+    const quitFromMainWindow = () => {
+        // Hide immediately while the existing before-quit cleanup runs.
+        app.isQuitting = true;
+        BrowserWindow.getAllWindows().forEach(w => {
+            if (!w.isDestroyed()) w.hide();
+        });
+        app.quit();
+    };
 
     // --- Window Control IPC Handlers ---
     ipcMain.on('minimize-window', (event) => {
@@ -112,6 +130,25 @@ function initialize(mainWindow, openChildWindows) {
         return windowPinService.isPinned(win);
     });
 
+    ipcMain.handle('request-main-window-close', (event, intent) => {
+        const win = getMainWindow();
+        if (!win || win.isDestroyed() || event.sender !== win.webContents
+            || !event.senderFrame || event.senderFrame !== win.webContents.mainFrame || event.senderFrame.detached) {
+            return 'denied';
+        }
+        if (intent !== 'idle' && intent !== 'busy' && intent !== 'confirmed') return 'denied';
+        if (app.isQuitting) return 'quitting';
+        if (intent !== 'confirmed') {
+            if (isDesktopWindowAlive()) {
+                win.hide();
+                return 'hidden';
+            }
+            if (intent === 'busy' || hasActiveMainChatWork()) return 'confirm';
+        }
+        quitFromMainWindow();
+        return 'quitting';
+    });
+
     ipcMain.on('close-window', (event) => {
         const win = BrowserWindow.fromWebContents(event.sender);
         if (win) {
@@ -133,12 +170,7 @@ function initialize(mainWindow, openChildWindows) {
                     win.hide();
                 } else {
                     // 桌面窗口不存在时，正常退出
-                    // 优化：立即隐藏所有窗口提供即时反馈，因为主进程清理（如音频引擎、分布式服务器）可能耗时数秒
-                    BrowserWindow.getAllWindows().forEach(w => {
-                        if (!w.isDestroyed()) w.hide();
-                    });
-                    app.isQuitting = true; // 标记正在退出，允许窗口关闭事件通过
-                    app.quit();
+                    quitFromMainWindow();
                 }
             } else {
                 win.close();
@@ -206,6 +238,7 @@ function initialize(mainWindow, openChildWindows) {
             title: payload.title,
             theme: payload.theme,
             ...(payload.gallery ? { gallery: payload.gallery, index: payload.index } : {}),
+            ...(payload.editTarget ? { editTarget: payload.editTarget } : {}),
         };
     });
 
@@ -270,8 +303,9 @@ function initialize(mainWindow, openChildWindows) {
         const theme = imageTheme(payload.theme);
         const galleryFields = sanitizeImageGallery(payload.gallery, payload.index, src);
 
-        // 图片列表、data URL 和超长地址用令牌传递，避免被窗口 URL 截断。
-        const needsToken = galleryFields.gallery || /^data:/i.test(src) || src.length > 1500;
+        const editTarget = payload?.editTarget && typeof payload.editTarget === 'object' ? payload.editTarget : null;
+        // 图片列表、data URL、超长地址或附件写回目标均用令牌传递，避免被窗口 URL 截断。
+        const needsToken = Boolean(editTarget) || galleryFields.gallery || /^data:/i.test(src) || src.length > 1500;
 
         let token = null;
         if (needsToken) {
@@ -282,6 +316,7 @@ function initialize(mainWindow, openChildWindows) {
                 title,
                 theme,
                 ...galleryFields,
+                ...(editTarget ? { editTarget } : {}),
                 createdAt: Date.now(),
             });
         }

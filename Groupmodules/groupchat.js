@@ -1276,27 +1276,31 @@ ${canvasData.errors || 'No errors'}
                 textForAIContext = (typeof msg.content === 'string') ? msg.content : '';
                 if (msg.attachments && msg.attachments.length > 0) {
                     for (const att of msg.attachments) {
+                        if (att?.hiddenInContext === true) continue;
                         const fileManagerData = att && att._fileManagerData ? att._fileManagerData : {};
                         // 🟢 同步：多级路径探测。优先使用 internalPath (物理路径)
                         // 兼容上下文编辑/拖拽追加后附件元数据位于顶层，或 _fileManagerData 丢失的历史结构。
                         const effectiveType = fileManagerData.type || att?.type || '';
-                        // @笔记实时引用：从笔记区真实文件重新读取最新内容。
-                        const isLiveNote = fileManagerData.isLiveReference === true || att?.isLiveReference === true;
-                        let effectiveExtractedText = fileManagerData.extractedText || att?.extractedText || '';
+                        // 实时引用（工作区 / 笔记区 / 外部源文件）：重读最新状态快照并处理失踪/二进制兜底。
+                        const isLiveRef = fileManagerData.isLiveReference === true || att?.isLiveReference === true;
+                        const effectiveExtractedText = fileManagerData.extractedText || att?.extractedText || '';
                         const effectiveImageFrames = fileManagerData.imageFrames || att?.imageFrames;
-                        if (isLiveNote) {
-                            const liveText = await fileManager.readLiveReferenceText({ ...att, ...fileManagerData, isLiveReference: true });
-                            if (typeof liveText === 'string') effectiveExtractedText = liveText;
-                        }
+                        const mergedLiveData = { ...att, ...fileManagerData, isLiveReference: isLiveRef };
+                        const liveSnapshot = isLiveRef ? await fileManager.readLiveReferenceSnapshot(mergedLiveData) : null;
                         const effectiveInternalPath = fileManagerData.internalPath || att?.internalPath;
                         const filePathForContext = effectiveInternalPath ||
                                                    att?.localPath ||
                                                    att?.src ||
                                                    (att?.name || '未知文件');
 
-                        if (isLiveNote) {
-                            const liveLabel = fileManager.describeLiveReference({ ...att, ...fileManagerData });
-                            textForAIContext += `\n\n[附加文件: ${filePathForContext} (${liveLabel})]\n${effectiveExtractedText}\n[/附加文件结束: ${att?.name || '未知文件'}]`;
+                        if (isLiveRef) {
+                            textForAIContext += `\n\n${fileManager.formatLiveReferenceContextBlock({
+                                filePath: filePathForContext,
+                                name: att?.name || fileManagerData.name || '未知文件',
+                                data: mergedLiveData,
+                                snapshot: liveSnapshot,
+                                fallbackText: effectiveExtractedText,
+                            })}`;
                         } else if (Array.isArray(effectiveImageFrames) && effectiveImageFrames.length > 0) {
                             textForAIContext += `\n\n[附加文件: ${filePathForContext} (扫描版/图像型PDF，已内联 ${effectiveImageFrames.length} 页多模态图像)]\n${effectiveExtractedText || ''}`;
                         } else if (typeof effectiveExtractedText === 'string' && effectiveExtractedText.trim() !== '') {
@@ -1324,6 +1328,7 @@ ${canvasData.errors || 'No errors'}
             // msg.attachments contains _fileManagerData which has internalPath
             if (msg.attachments && msg.attachments.length > 0) {
                 for (const att of msg.attachments) {
+                    if (att?.hiddenInContext === true) continue;
                     const fileManagerData = att && att._fileManagerData ? att._fileManagerData : {};
                     const effectiveImageFrames = fileManagerData.imageFrames || att?.imageFrames;
                     if (Array.isArray(effectiveImageFrames) && effectiveImageFrames.length > 0) {
@@ -2045,27 +2050,31 @@ ${canvasData.errors || 'No errors'}
 
         if (msg.attachments && msg.attachments.length > 0) {
             for (const att of msg.attachments) {
+                if (att?.hiddenInContext === true) continue;
                 const fileManagerData = att && att._fileManagerData ? att._fileManagerData : {};
                 // 🟢 极其关键：直接强取物理路径，不给文件名回退的机会
                 // 兼容上下文编辑/拖拽追加后附件元数据位于顶层，或 _fileManagerData 丢失的历史结构。
                 const effectiveType = fileManagerData.type || att?.type || '';
-                // @笔记实时引用：从笔记区真实文件重新读取最新内容。
-                const isLiveNote = fileManagerData.isLiveReference === true || att?.isLiveReference === true;
-                let effectiveExtractedText = fileManagerData.extractedText || att?.extractedText || '';
+                // 实时引用（工作区 / 笔记区 / 外部源文件）：重读最新状态快照并处理失踪/二进制兜底。
+                const isLiveRef = fileManagerData.isLiveReference === true || att?.isLiveReference === true;
+                const effectiveExtractedText = fileManagerData.extractedText || att?.extractedText || '';
                 const effectiveImageFrames = fileManagerData.imageFrames || att?.imageFrames;
-                if (isLiveNote) {
-                    const liveText = await fileManager.readLiveReferenceText({ ...att, ...fileManagerData, isLiveReference: true });
-                    if (typeof liveText === 'string') effectiveExtractedText = liveText;
-                }
+                const mergedLiveData = { ...att, ...fileManagerData, isLiveReference: isLiveRef };
+                const liveSnapshot = isLiveRef ? await fileManager.readLiveReferenceSnapshot(mergedLiveData) : null;
                 const effectiveInternalPath = fileManagerData.internalPath || att?.internalPath;
                 const filePathForContext = effectiveInternalPath ||
                                            att?.localPath ||
                                            att?.src ||
                                            (att?.name || '未知文件');
 
-                if (isLiveNote) {
-                    const liveLabel = fileManager.describeLiveReference({ ...att, ...fileManagerData });
-                    textForAIContext += `\n\n[附加文件: ${filePathForContext} (${liveLabel})]\n${effectiveExtractedText}\n[/附加文件结束: ${att?.name || '未知文件'}]`;
+                if (isLiveRef) {
+                    textForAIContext += `\n\n${fileManager.formatLiveReferenceContextBlock({
+                        filePath: filePathForContext,
+                        name: att?.name || fileManagerData.name || '未知文件',
+                        data: mergedLiveData,
+                        snapshot: liveSnapshot,
+                        fallbackText: effectiveExtractedText,
+                    })}`;
                 } else if (Array.isArray(effectiveImageFrames) && effectiveImageFrames.length > 0) {
                     textForAIContext += `\n\n[附加文件: ${filePathForContext} (扫描版/图像型PDF，已内联 ${effectiveImageFrames.length} 页多模态图像)]\n${effectiveExtractedText || ''}`;
                 } else if (typeof effectiveExtractedText === 'string' && effectiveExtractedText.trim() !== '') {
@@ -2090,6 +2099,7 @@ ${canvasData.errors || 'No errors'}
 
         if (msg.attachments && msg.attachments.length > 0) {
             for (const att of msg.attachments) {
+                if (att?.hiddenInContext === true) continue;
                 const fileManagerData = att && att._fileManagerData ? att._fileManagerData : {};
                 const effectiveImageFrames = fileManagerData.imageFrames || att?.imageFrames;
                 if (Array.isArray(effectiveImageFrames) && effectiveImageFrames.length > 0) {
@@ -2722,7 +2732,7 @@ async function getGroupTopics(groupId, searchTerm = '') {
                  ? groupConfig.topics
                  : [];
 
-    if (topics.length === 0 && !searchTerm) { // Only add default if no search term and no topics
+    if (topics.length === 0 && !searchTerm && groupConfig.topicLibraryIntentionalEmpty !== true) {
         const defaultTopic = { id: `group_topic_${Date.now()}`, name: "主要群聊", createdAt: Date.now() };
         topics.push(defaultTopic);
         // Optionally save this default topic back to config if it was truly missing
@@ -2793,7 +2803,9 @@ async function deleteGroupTopicUnlocked(groupId, topicIdToDelete) {
     const topicDataDir = path.join(mainAppPaths.USER_DATA_DIR, groupId, 'topics', topicIdToDelete);
     const removeHistory = () => fs.remove(topicDataDir);
     if (groupHistoryMutationQueue) {
-        await groupHistoryMutationQueue.run(getGroupHistoryDescriptor(groupId, topicIdToDelete), removeHistory);
+        const desc = getGroupHistoryDescriptor(groupId, topicIdToDelete);
+        await groupHistoryMutationQueue.run(desc, removeHistory);
+        groupHistoryMutationQueue.invalidateCache?.(desc);
     } else {
         await removeHistory();
     }
@@ -2874,6 +2886,16 @@ async function saveGroupTopicTitle(groupId, topicId, newTitle, options = {}) {
 
 async function getGroupChatHistory(groupId, topicId) {
     if (!mainAppPaths.USER_DATA_DIR) return { error: "Paths not initialized" };
+    if (groupHistoryMutationQueue?.readCached) {
+        try {
+            return await groupHistoryMutationQueue.readCached(
+                { itemId: groupId, itemType: 'group', topicId },
+                { clone: true }
+            );
+        } catch (e) {
+            return [];
+        }
+    }
     const historyFile = path.join(mainAppPaths.USER_DATA_DIR, groupId, 'topics', topicId, 'history.json');
     if (await fs.pathExists(historyFile)) {
         try {
@@ -3110,6 +3132,16 @@ async function interruptGroupChatQueue(groupId, topicId) {
 }
 
 
+function hasActiveGroupWork() {
+    if (activeRequestControllers.size > 0 || ordinaryGroupRuns.size > 0) return true;
+    if (jevSessionOrchestrator?.sessions) {
+        for (const session of jevSessionOrchestrator.sessions.values()) {
+            if (session?.runPromise) return true;
+        }
+    }
+    return false;
+}
+
 module.exports = {
     noteToolApprovalMessage,
     DEFAULT_GROUP_CONTEXT_MESSAGE_WINDOW_SIZE,
@@ -3132,12 +3164,14 @@ module.exports = {
     continueJevGroupChat,
     enqueueJevGroupAgent,
     getJevGroupChatState,
+    hasActiveGroupWork,
     saveAgentGroupAvatar,
     getGroupTopics,
     createNewTopicForGroup,
     deleteGroupTopic,
     saveGroupTopicTitle,
     mutateGroupConfig,
+    runGroupConfigOperation,
     regenerateGroupTopicTitle,
     getGroupChatHistory,
 };

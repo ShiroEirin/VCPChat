@@ -9,6 +9,7 @@ test.before(async () => {
         ...await import('../modules/chat/contextCompactionService.js'),
         ...await import('../modules/chat/contextCompactionState.js'),
         ...await import('../modules/chat/chatHistoryMutationAuthority.js'),
+        ...await import('../modules/chat/historyJsonEquality.js'),
     };
 });
 
@@ -45,6 +46,7 @@ function createFixture(options = {}) {
     Object.assign(window, compactionDependencies);
     if (options.compactionService) window.createContextCompactionService = () => options.compactionService;
     const chatManagerSource = fs.readFileSync('modules/chatManager.js', 'utf8')
+        .replace(/import\s*\{\s*equalHistoryJson\s*\}\s*from\s*['"][^'"]+['"];\s*/, '')
         .replace(/import\s*\{[^}]*\}\s*from\s*['"]\.\/chat\/contextCompaction(?:Service|State)\.js['"];\s*/g, '')
         .replace(/import\s*\{[\s\S]*?\}\s*from\s*['"]\.\/chat\/singleChatRequestOrchestrator\.js['"];\s*/, '')
         .replace(/import\s*\{\s*publishConversationSelection\s*\}\s*from\s*['"][^'"]+['"];\s*/, '')
@@ -799,6 +801,30 @@ test('a deletion completed for an old assistant cannot rewrite the new assistant
     assert.equal(state.topicId, 'topic-b');
     assert.deepEqual(state.history.map(message => message.id), ['b-message']);
     fixture.dom.window.close();
+});
+
+test('archiving the last topic clears selection, and revisiting its owner does not create a default', async t => {
+    const f = createFixture();
+    t.after(() => f.dom.window.close());
+    const config = f.configs['agent-a'];
+    const select = () => f.chatManager.selectItem('agent-a', 'agent', 'Agent A', null, config);
+    const first = select();
+    await new Promise(resolve => setImmediate(resolve));
+    f.topicRequests.get('agent-a').resolve(config.topics);
+    await first;
+    assert.equal(f.state().topicId, 'topic-a');
+    config.topicLibraryIntentionalEmpty = true;
+    config.topics = [];
+    await f.chatManager.handleTopicDeletion([], { id: 'agent-a', type: 'agent', topicId: 'topic-a', archived: true });
+    assert.equal(f.state().topicId, null);
+    assert.equal(f.state().history.length, 0);
+    assert.equal(f.savedSettings.at(-1).__vcpSettingsOps.find(op => op.path[0] === 'lastOpenTopicId').value, null);
+    const revisit = select();
+    await new Promise(resolve => setImmediate(resolve));
+    f.topicRequests.get('agent-a').resolve([]);
+    await revisit;
+    assert.equal(f.state().topicId, null);
+    assert.equal(f.createTopicRequests.has('agent-a'), false);
 });
 
 test('ChatManager dispose retracts Canvas subscriptions and ignores late Canvas events', async () => {

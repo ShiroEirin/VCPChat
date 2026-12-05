@@ -14,7 +14,7 @@ const {
 const topicTitleManager = require('../../Groupmodules/topicTitleManager');
 const { beginTrajectoryCall, clearTrajectoryOf, normalizeUsage, sessionKeyFromContext, sourceFromContext } = require('../modelTrajectory');
 const { observeAgentMood, teeCall } = require('../agentMood');
-const { HistoryMutationQueue } = require('../services/historyMutationQueue');
+const { HistoryMutationQueue, conversationKey } = require('../services/historyMutationQueue');
 const workspaceHandlers = require('./workspaceHandlers');
 const { removeSideChatChildrenOfParent } = require('./sideChatHandlers');
 const { hostHooks } = require('../hostHooks');
@@ -22,12 +22,81 @@ const { describeChatRequestError, readChatHttpError, chatResponseError } = requi
 const { createSleepStreamIdle, getChatStreamDispatcher } = require('../chat/sleepStreamIdle');
 const { createSleepStreamRequests } = require('../chat/sleepStreamRequests');
 const { applyHostedNativeFc } = require('../chat/hostedNativeFc');
+const { createTopicMarkerStore, normalizeTopicMarker } = require('../services/topicMarkerStore');
 
 /**
  * 若 filePath 属于已登记工作区且是文本/代码文件，创建真实路径实时引用；否则返回 null，
  * 调用方继续走复制附件逻辑。超出大小上限等失败同样回退复制，不阻断附件添加。
  */
-async function tryCreateWorkspaceLiveReference(filePath, displayName, fileTypeHint) {
+function inferMediaMimeHint(filePath, fallbackHint = 'application/octet-stream') {
+    if (fallbackHint && fallbackHint !== 'application/octet-stream') return fallbackHint;
+    const ext = path.extname(String(filePath || '')).toLowerCase();
+    if (['.png', '.jpg', '.jpeg', '.gif', '.webp'].includes(ext)) {
+        const mimeExt = ext.substring(1) === 'jpg' ? 'jpeg' : ext.substring(1);
+        return `image/${mimeExt}`;
+    }
+    if (['.mp3', '.wav', '.ogg', '.flac', '.aac', '.aiff'].includes(ext)) {
+        const mimeExt = ext.substring(1);
+        return `audio/${mimeExt === 'mp3' ? 'mpeg' : mimeExt}`;
+    }
+    if (['.mp4', '.webm'].includes(ext)) {
+        return `video/${ext.substring(1)}`;
+    }
+    if (['.md', '.txt'].includes(ext)) {
+        return 'text/plain';
+    }
+    return fallbackHint || 'application/octet-stream';
+}
+
+async function resolveConversationBaseDir(ownerType, ownerId) {
+    try {
+        const conversationContext = require('../services/conversationContext');
+        if (ownerId && ['agent', 'group'].includes(ownerType)) {
+            const ctx = await conversationContext.resolve({ type: ownerType, id: ownerId });
+            if (ctx?.success && ctx.activeWorkspaceId && Array.isArray(ctx.workspaces)) {
+                const activeWs = ctx.workspaces.find(ws => ws.id === ctx.activeWorkspaceId && ws.enabled !== false);
+                if (activeWs?.path) return activeWs.path;
+            }
+        }
+    } catch { /* ConversationContext 未就绪时回退全局工作区状态 */ }
+
+    const index = workspaceHandlers.getWorkspaceIndex?.();
+    const activeId = workspaceHandlers.getActiveWorkspaceId?.();
+    if (index) {
+        const enabled = index.list().filter(ws => ws.enabled !== false);
+        if (activeId) {
+            const matched = enabled.find(ws => ws.id === activeId);
+            if (matched?.path) return matched.path;
+        }
+        if (enabled.length === 1) return enabled[0].path;
+    }
+    return null;
+}
+
+function resolveCandidateFilePath(rawInputPath, baseDir = null) {
+    const fileManager = require('../fileManager');
+    if (typeof rawInputPath !== 'string') return '';
+    const trimmed = rawInputPath.trim();
+    if (!trimmed) return '';
+
+    // 支持在 @{"alias/sub/file.js"} 中按已启用工作区别名前缀定位
+    if (!path.isAbsolute(trimmed) && !trimmed.startsWith('~') && !trimmed.startsWith('file://')) {
+        const normalized = trimmed.replace(/\\/g, '/').replace(/^@/, '');
+        const slashIdx = normalized.indexOf('/');
+        if (slashIdx > 0) {
+            const headAlias = normalized.slice(0, slashIdx);
+            const index = workspaceHandlers.getWorkspaceIndex?.();
+            const byAlias = index?.findByAlias?.(headAlias);
+            if (byAlias?.config?.path) {
+                const rest = normalized.slice(slashIdx + 1);
+                return path.resolve(byAlias.config.path, ...rest.split('/'));
+            }
+        }
+    }
+    return fileManager.cleanFileSource(trimmed, { baseDir });
+}
+
+async function tryCreateWorkspaceLiveReference(filePath, displayName, fileTypeHint, options = {}) {
     if (typeof filePath !== 'string' || !filePath) return null;
     const fileManager = require('../fileManager');
     const owner = workspaceHandlers.resolveWorkspaceFile(filePath);
@@ -37,14 +106,150 @@ async function tryCreateWorkspaceLiveReference(filePath, displayName, fileTypeHi
             owner.absolutePath,
             displayName || path.basename(owner.absolutePath),
             fileTypeHint || 'text/plain',
-            { workspace: { workspaceId: owner.workspaceId, alias: owner.alias, relPath: owner.relPath } }
+            {
+                workspace: { workspaceId: owner.workspaceId, alias: owner.alias, relPath: owner.relPath },
+                allowOversize: options.allowOversize === true,
+                allowBinaryPathOnly: options.allowBinaryPathOnly === true,
+            }
         );
         console.log(`[ChatHandlers] Attached workspace live reference ${owner.alias}:${owner.relPath}`);
         return liveRef;
     } catch (error) {
+        if (error?.code === 'LIVE_REFERENCE_OVERSIZE' && options.interactiveOversize === true) {
+            throw error;
+        }
         console.warn(`[ChatHandlers] Workspace live reference failed for ${filePath}, falling back to copy:`, error.message);
         return null;
     }
+}
+
+/**
+ * 统一处理本地路径的附件创建策略（常规模式 vs 源文件实时链路模式 + 超限候选识别）。
+ */
+async function processLocalPathAttachment({
+    rawPath,
+    displayName,
+    fileTypeHint,
+    agentId,
+    topicId,
+    linkMode = 'default',
+    allowOversize = false,
+    interactiveOversize = false,
+    baseDir = null,
+}) {
+    const fileManager = require('../fileManager');
+    const resolvedPath = resolveCandidateFilePath(rawPath, baseDir);
+    if (!resolvedPath) {
+        return { kind: 'error', name: displayName || String(rawPath || '未知路径'), error: '无效的文件路径' };
+    }
+
+    let stat;
+    try {
+        stat = await fs.stat(resolvedPath);
+    } catch (err) {
+        const reason = err?.code === 'ENOENT' ? `路径未找到: ${rawPath}` : (err?.message || String(err));
+        return { kind: 'error', path: resolvedPath, name: displayName || path.basename(resolvedPath), error: reason, code: err?.code };
+    }
+
+    if (stat.isDirectory()) {
+        return {
+            kind: 'error',
+            path: resolvedPath,
+            name: displayName || path.basename(resolvedPath),
+            error: `该路径是文件夹而非具体文件: ${resolvedPath}`,
+            code: 'EISDIR',
+        };
+    }
+    if (!stat.isFile()) {
+        return {
+            kind: 'error',
+            path: resolvedPath,
+            name: displayName || path.basename(resolvedPath),
+            error: `不支持的特殊文件系统对象: ${resolvedPath}`,
+        };
+    }
+
+    const effectiveName = displayName || path.basename(resolvedPath);
+    const effectiveMime = inferMediaMimeHint(resolvedPath, fileTypeHint);
+    const isSourceMode = linkMode === 'source';
+
+    // 1. 多媒体与富文档（图片/音视频/PDF/Office）始终走既有 storeFile 快照管线，保护多模态预览与稳定性
+    if (fileManager.isManagedMediaOrOfficeFile(resolvedPath)) {
+        const stored = await fileManager.storeFile(resolvedPath, effectiveName, agentId, topicId, effectiveMime);
+        return { kind: 'attachment', attachment: stored };
+    }
+
+    // 2. 落在已登记工作区内：无论左键常规模式还是右键源文件模式，均优先建立工作区实时引用
+    const wsOwner = workspaceHandlers.resolveWorkspaceFile(resolvedPath);
+    if (wsOwner && (isSourceMode || fileManager.isLiveReferenceCandidate(wsOwner.absolutePath, { workspace: true }))) {
+        try {
+            const wsRef = await fileManager.createLiveFileReference(
+                wsOwner.absolutePath,
+                effectiveName,
+                effectiveMime,
+                {
+                    workspace: { workspaceId: wsOwner.workspaceId, alias: wsOwner.alias, relPath: wsOwner.relPath },
+                    allowOversize,
+                    allowBinaryPathOnly: isSourceMode,
+                    allowSniffText: isSourceMode,
+                }
+            );
+            return { kind: 'attachment', attachment: wsRef };
+        } catch (error) {
+            if (error?.code === 'LIVE_REFERENCE_OVERSIZE' && interactiveOversize) {
+                return {
+                    kind: 'oversize',
+                    candidate: {
+                        path: wsOwner.absolutePath,
+                        name: effectiveName,
+                        size: stat.size,
+                        hardCapExceeded: stat.size > fileManager.MAX_OVERSIZE_LIVE_BYTES,
+                        linkMode: isSourceMode ? 'source' : 'default',
+                    },
+                };
+            }
+            if (isSourceMode) {
+                return { kind: 'error', path: resolvedPath, name: effectiveName, error: error.message };
+            }
+            // 非交互式旧入口回退复制
+        }
+    }
+
+    // 3. 工作区外的显式源文件链路模式（右键回形针 / @{...} 路径语法）：零复制建立 external 实时引用（二进制自动转为仅路径拦截说明）
+    if (isSourceMode) {
+        try {
+            const extRef = await fileManager.createLiveFileReference(
+                resolvedPath,
+                effectiveName,
+                effectiveMime,
+                {
+                    external: true,
+                    allowOversize,
+                    allowBinaryPathOnly: true,
+                    allowSniffText: true,
+                }
+            );
+            return { kind: 'attachment', attachment: extRef };
+        } catch (error) {
+            if (error?.code === 'LIVE_REFERENCE_OVERSIZE' && interactiveOversize) {
+                return {
+                    kind: 'oversize',
+                    candidate: {
+                        path: resolvedPath,
+                        name: effectiveName,
+                        size: stat.size,
+                        hardCapExceeded: stat.size > fileManager.MAX_OVERSIZE_LIVE_BYTES,
+                        linkMode: 'source',
+                    },
+                };
+            }
+            return { kind: 'error', path: resolvedPath, name: effectiveName, error: error.message };
+        }
+    }
+
+    // 4. 常规模式下的工作区外普通文件：维持原有 storeFile 内容寻址复制
+    const stored = await fileManager.storeFile(resolvedPath, effectiveName, agentId, topicId, effectiveMime);
+    return { kind: 'attachment', attachment: stored };
 }
 
 function stableStringify(value) {
@@ -220,6 +425,7 @@ function initialize(mainWindow, context) {
         fileWatcher,
         agentConfigManager,
         settingsManager,
+        composerDraftStore = null,
         historyMutationQueue = new HistoryMutationQueue({ userDataDir: USER_DATA_DIR, fileWatcher })
     } = context;
 
@@ -247,6 +453,15 @@ function initialize(mainWindow, context) {
     if (ipcHandlersRegistered) {
         return;
     }
+
+    ipcMain.handle('composer-drafts:take', async () => {
+        if (!composerDraftStore) return { success: true, drafts: {} };
+        return composerDraftStore.takePersisted();
+    });
+
+    ipcMain.on('composer-drafts:patch', (_event, patch) => {
+        composerDraftStore?.applyPatch(patch);
+    });
 
     ipcMain.handle('claim-pending-flowlock-topic', async (event, agentId, constraints = {}) => {
         if (!agentId) {
@@ -519,26 +734,20 @@ function initialize(mainWindow, context) {
         if (!groupId || !Array.isArray(orderedTopicIds)) {
             return { success: false, error: '无效的 groupId 或 topic IDs' };
         }
-        const groupConfigPath = path.join(APP_DATA_ROOT_IN_PROJECT, 'AgentGroups', groupId, 'config.json');
         try {
-            const groupConfig = await fs.readJson(groupConfigPath);
-            if (!Array.isArray(groupConfig.topics)) groupConfig.topics = [];
-
-            const newTopicsArray = [];
-            const topicMap = new Map(groupConfig.topics.map(topic => [topic.id, topic]));
-
-            orderedTopicIds.forEach(id => {
-                if (topicMap.has(id)) {
-                    newTopicsArray.push(topicMap.get(id));
-                    topicMap.delete(id);
+            conversationKey({ itemType: 'group', itemId: groupId, topicId: 'order' });
+            const { mutateGroupConfig } = require('../../Groupmodules/groupchat');
+            const result = await mutateGroupConfig(groupId, config => {
+                const byId = new Map((Array.isArray(config.topics) ? config.topics : []).map(topic => [topic.id, topic]));
+                const topics = [];
+                for (const id of orderedTopicIds) {
+                    if (!byId.has(id)) continue;
+                    topics.push(byId.get(id));
+                    byId.delete(id);
                 }
+                return { topics: [...topics, ...byId.values()] };
             });
-
-            newTopicsArray.push(...topicMap.values());
-            groupConfig.topics = newTopicsArray;
-
-            await fs.writeJson(groupConfigPath, groupConfig, { spaces: 2 });
-            return { success: true };
+            return result.success ? { success: true } : result;
         } catch (error) {
             console.error(`Error saving topic order for group ${groupId}:`, error);
             return { success: false, error: error.message };
@@ -703,15 +912,19 @@ function initialize(mainWindow, context) {
         }
     });
 
+    ipcMain.handle('get-topic-outline', async (_event, ownerId, topicId, mode) => {
+        const historyPath = historyMutationQueue.getHistoryPath(ownerId, topicId);
+        const service = require('../services/topicOutline');
+        return mode === 'snapshot' ? service.snapshot(historyPath) : service.readOutline(historyPath);
+    });
+
     ipcMain.handle('get-chat-history', async (event, agentId, topicId) => {
         if (!topicId) return { error: `获取Agent ${agentId} 聊天历史失败: topicId 未提供。` };
         try {
-            const historyFile = path.join(USER_DATA_DIR, agentId, 'topics', topicId, 'history.json');
-            // 只读获取历史绝不创建目录，防止已删除的话题被并发的列表未读统计或懒加载重新创建出空文件夹
-            if (await fs.pathExists(historyFile)) {
-                return await fs.readJson(historyFile);
-            }
-            return [];
+            return await historyMutationQueue.readCached(
+                { itemId: agentId, itemType: 'agent', topicId },
+                { clone: false }
+            );
         } catch (error) {
             console.error(`获取Agent ${agentId} 话题 ${topicId} 聊天历史失败:`, error);
             return { error: error.message };
@@ -822,8 +1035,16 @@ function initialize(mainWindow, context) {
                 if (!currentConfig.topics || !Array.isArray(currentConfig.topics)) {
                     return { error: `配置文件损坏或缺少话题列表。` };
                 }
-                if (!currentConfig.topics.some(t => t.id === topicIdToDelete)) {
+                const targetTopic = currentConfig.topics.find(t => t.id === topicIdToDelete);
+                if (!targetTopic) {
                     return { error: `未找到要删除的话题 ID: ${topicIdToDelete}` };
+                }
+                if (targetTopic.marker?.deleteProtected === true) {
+                    return {
+                        success: false,
+                        code: 'TOPIC_DELETE_PROTECTED',
+                        error: `话题 "${targetTopic.name || topicIdToDelete}" 已开启防误删保护，请先解除保护后再删除。`
+                    };
                 }
 
                 const replacementTimestamp = Date.now();
@@ -831,6 +1052,12 @@ function initialize(mainWindow, context) {
                 let replacementCreated = false;
                 let remainingTopics;
                 await agentConfigManager.updateAgentConfig(agentId, existingConfig => {
+                    const lockedTopic = (existingConfig.topics || []).find(topic => topic.id === topicIdToDelete);
+                    if (lockedTopic?.marker?.deleteProtected === true) {
+                        const protectionError = new Error(`话题 "${lockedTopic.name || topicIdToDelete}" 已开启防误删保护，请先解除保护后再删除。`);
+                        protectionError.code = 'TOPIC_DELETE_PROTECTED';
+                        throw protectionError;
+                    }
                     let filtered = (existingConfig.topics || []).filter(topic => topic.id !== topicIdToDelete);
                     if (filtered.length === 0) {
                         filtered = [{
@@ -854,6 +1081,7 @@ function initialize(mainWindow, context) {
                         { itemId: agentId, itemType: 'agent', topicId: topicIdToDelete },
                         () => fs.remove(topicDataDir)
                     );
+                    historyMutationQueue.invalidateCache({ itemId: agentId, itemType: 'agent', topicId: topicIdToDelete });
                 } });
                 const topicBackupPath = path.join(AGENT_DIR, agentId, 'config.topic.backup.json');
                 if (await fs.pathExists(topicBackupPath)) {
@@ -881,7 +1109,11 @@ function initialize(mainWindow, context) {
             }
         } catch (error) {
             console.error(`删除Agent ${agentId} 的话题 ${topicIdToDelete} 失败:`, error);
-            return { error: error.message };
+            return {
+                success: false,
+                ...(error?.code ? { code: error.code } : {}),
+                error: error.message
+            };
         }
     });
 
@@ -923,11 +1155,12 @@ function initialize(mainWindow, context) {
         }
     });
 
-    ipcMain.handle('select-files-to-send', async (event, agentId, topicId) => {
+    ipcMain.handle('select-files-to-send', async (event, agentId, topicId, options = {}) => {
         if (!agentId || !topicId) {
             console.error('[Main - select-files-to-send] Agent ID or Topic ID not provided.');
             return { error: "Agent ID and Topic ID are required to select files." };
         }
+        const linkMode = options?.linkMode === 'source' ? 'source' : 'default';
 
         const listenerWasActive = context.getSelectionListenerStatus();
         if (listenerWasActive) {
@@ -946,7 +1179,9 @@ function initialize(mainWindow, context) {
         try {
             const ownerWindow = BrowserWindow.fromWebContents(event.sender) || mainWindow;
             result = await dialog.showOpenDialog(ownerWindow, {
-                title: '选择要发送的文件',
+                title: linkMode === 'source'
+                    ? '选择以源文件实时链路引用的文件（文本/代码免复制直连源文件）'
+                    : '选择要发送的文件',
                 properties: ['openFile', 'multiSelections'],
                 ...(defaultPath ? { defaultPath } : {})
             });
@@ -967,34 +1202,85 @@ function initialize(mainWindow, context) {
             }
 
             const storedFilesInfo = [];
+            const oversizeCandidates = [];
             for (const filePath of result.filePaths) {
                 try {
-                    const originalName = path.basename(filePath);
-                    const ext = path.extname(filePath).toLowerCase();
-                    let fileTypeHint = 'application/octet-stream';
-                    if (['.png', '.jpg', '.jpeg', '.gif', '.webp'].includes(ext)) {
-                        let mimeExt = ext.substring(1);
-                        if (mimeExt === 'jpg') mimeExt = 'jpeg';
-                        fileTypeHint = `image/${mimeExt}`;
-                    } else if (['.mp3', '.wav', '.ogg', '.flac', '.aac', '.aiff'].includes(ext)) {
-                        const mimeExt = ext.substring(1);
-                        fileTypeHint = `audio/${mimeExt === 'mp3' ? 'mpeg' : mimeExt}`;
-                    } else if (['.mp4', '.webm'].includes(ext)) {
-                        fileTypeHint = `video/${ext.substring(1)}`;
+                    const outcome = await processLocalPathAttachment({
+                        rawPath: filePath,
+                        displayName: path.basename(filePath),
+                        agentId,
+                        topicId,
+                        linkMode,
+                        allowOversize: false,
+                        interactiveOversize: true,
+                    });
+                    if (outcome.kind === 'attachment') {
+                        storedFilesInfo.push(outcome.attachment);
+                    } else if (outcome.kind === 'oversize') {
+                        oversizeCandidates.push(outcome.candidate);
+                    } else {
+                        storedFilesInfo.push({ name: outcome.name || path.basename(filePath), error: outcome.error });
                     }
-
-                    const fileManager = require('../fileManager');
-                    const storedFile = await tryCreateWorkspaceLiveReference(filePath, originalName, fileTypeHint)
-                        || await fileManager.storeFile(filePath, originalName, agentId, topicId, fileTypeHint);
-                    storedFilesInfo.push(storedFile);
                 } catch (error) {
                     console.error(`[Main - select-files-to-send] Error storing file ${filePath}:`, error);
                     storedFilesInfo.push({ name: path.basename(filePath), error: error.message });
                 }
             }
-            return { success: true, attachments: storedFilesInfo };
+            return {
+                success: true,
+                attachments: storedFilesInfo,
+                ...(oversizeCandidates.length > 0 ? { oversizeCandidates } : {}),
+            };
         }
         return { success: false, attachments: [] };
+    });
+
+    ipcMain.handle('resolve-source-links', async (_event, agentId, topicId, rawPaths, options = {}) => {
+        if (!agentId || !topicId) {
+            return { success: false, error: '缺少会话或话题标识，无法建立源文件引用。', attachments: [], errors: [], oversizeCandidates: [] };
+        }
+        if (!Array.isArray(rawPaths) || rawPaths.length === 0) {
+            return { success: true, attachments: [], errors: [], oversizeCandidates: [] };
+        }
+        const linkMode = options?.linkMode === 'default' ? 'default' : 'source';
+        const allowOversize = options?.allowOversize === true;
+        const interactiveOversize = options?.interactiveOversize !== false && !allowOversize;
+        const itemType = options?.itemType === 'group' ? 'group' : 'agent';
+        const baseDir = await resolveConversationBaseDir(itemType, agentId);
+
+        const attachments = [];
+        const oversizeCandidates = [];
+        const errors = [];
+
+        for (const rawPath of rawPaths) {
+            try {
+                const outcome = await processLocalPathAttachment({
+                    rawPath,
+                    agentId,
+                    topicId,
+                    linkMode,
+                    allowOversize,
+                    interactiveOversize,
+                    baseDir,
+                });
+                if (outcome.kind === 'attachment') {
+                    attachments.push(outcome.attachment);
+                } else if (outcome.kind === 'oversize') {
+                    oversizeCandidates.push(outcome.candidate);
+                } else {
+                    errors.push({ path: outcome.path || String(rawPath), name: outcome.name, error: outcome.error, code: outcome.code });
+                }
+            } catch (error) {
+                errors.push({ path: String(rawPath), error: error.message || String(error) });
+            }
+        }
+
+        return {
+            success: errors.length === 0,
+            attachments,
+            oversizeCandidates,
+            errors,
+        };
     });
 
     ipcMain.handle('handle-text-paste-as-file', async (event, agentId, topicId, textContent) => {
@@ -1055,12 +1341,54 @@ function initialize(mainWindow, context) {
 
                 const fileManager = require('../fileManager');
 
-                // 工作区文件（@工作区 / 拖拽 / 分享）：识别为真实路径实时引用。
+                // 显式源文件实时链路（如拖拽透传 linkMode:'source'）或工作区文件识别：
+                if (typeof fileData.path === 'string' && fileData.linkMode === 'source') {
+                    const outcome = await processLocalPathAttachment({
+                        rawPath: fileData.path,
+                        displayName: fileData.name,
+                        fileTypeHint,
+                        agentId,
+                        topicId,
+                        linkMode: 'source',
+                        allowOversize: fileData.allowOversize === true,
+                        interactiveOversize: fileData.checkOversize === true,
+                    });
+                    if (outcome.kind === 'attachment') {
+                        storedFilesInfo.push({ success: true, attachment: outcome.attachment, name: fileData.name });
+                    } else if (outcome.kind === 'oversize') {
+                        storedFilesInfo.push({ success: false, oversizeCandidate: outcome.candidate, name: fileData.name });
+                    } else {
+                        storedFilesInfo.push({ name: fileData.name || outcome.name, error: outcome.error });
+                    }
+                    continue;
+                }
+
+                // 工作区文件（@工作区 / 拖拽 / 分享）：识别为真实路径实时引用；交互态拖拽支持 >1MB 勾选弹窗。
                 if (typeof fileData.path === 'string') {
-                    const workspaceRef = await tryCreateWorkspaceLiveReference(fileData.path, fileData.name, fileTypeHint);
-                    if (workspaceRef) {
-                        storedFilesInfo.push({ success: true, attachment: workspaceRef, name: fileData.name });
-                        continue;
+                    try {
+                        const workspaceRef = await tryCreateWorkspaceLiveReference(fileData.path, fileData.name, fileTypeHint, {
+                            allowOversize: fileData.allowOversize === true,
+                            interactiveOversize: fileData.checkOversize === true,
+                        });
+                        if (workspaceRef) {
+                            storedFilesInfo.push({ success: true, attachment: workspaceRef, name: fileData.name });
+                            continue;
+                        }
+                    } catch (wsError) {
+                        if (wsError?.code === 'LIVE_REFERENCE_OVERSIZE' && fileData.checkOversize === true) {
+                            storedFilesInfo.push({
+                                success: false,
+                                name: fileData.name,
+                                oversizeCandidate: {
+                                    path: wsError.filePath || fileData.path,
+                                    name: fileData.name || path.basename(fileData.path),
+                                    size: wsError.fileSize || fileData.size || 0,
+                                    hardCapExceeded: (wsError.fileSize || 0) > fileManager.MAX_OVERSIZE_LIVE_BYTES,
+                                    linkMode: 'default',
+                                },
+                            });
+                            continue;
+                        }
                     }
                 }
 
@@ -1857,6 +2185,78 @@ function initialize(mainWindow, context) {
             };
         } catch (error) {
             console.error('[setTopicUnread] Error:', error);
+            return { success: false, error: error.message };
+        }
+    });
+
+    const topicMarkerStore = createTopicMarkerStore({
+        settingsPath: path.join(APP_DATA_ROOT_IN_PROJECT, 'topic-marker-settings.json')
+    });
+
+    ipcMain.handle('get-topic-marker-settings', async () => {
+        try {
+            const settings = await topicMarkerStore.readSettings();
+            return { success: true, settings };
+        } catch (error) {
+            console.error('[getTopicMarkerSettings] Error:', error);
+            return { success: false, error: error.message };
+        }
+    });
+
+    ipcMain.handle('save-topic-marker-settings', async (_event, nextSettings) => {
+        try {
+            const settings = await topicMarkerStore.updateSettings(nextSettings);
+            if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+                mainWindow.webContents.send('topic-marker-settings-updated', settings);
+            }
+            return { success: true, settings };
+        } catch (error) {
+            console.error('[saveTopicMarkerSettings] Error:', error);
+            return { success: false, error: error.message };
+        }
+    });
+
+    ipcMain.handle('save-agent-topic-marker', async (_event, agentId, topicId, rawMarker) => {
+        try {
+            if (!agentId || !topicId) {
+                return { success: false, error: '缺少有效的 agentId 或 topicId 参数。' };
+            }
+            if (!agentConfigManager) {
+                return { success: false, error: 'AgentConfigManager 未初始化，无法安全保存话题标记。' };
+            }
+
+            const normalizedMarker = normalizeTopicMarker(rawMarker);
+            let savedTopics = null;
+            await agentConfigManager.updateAgentConfig(agentId, existingConfig => {
+                if (!Array.isArray(existingConfig.topics)) {
+                    throw new Error('配置文件损坏或缺少话题列表');
+                }
+                let found = false;
+                const topics = existingConfig.topics.map(topic => {
+                    if (topic.id !== topicId) return topic;
+                    found = true;
+                    const updatedTopic = { ...topic };
+                    if (normalizedMarker) {
+                        updatedTopic.marker = normalizedMarker;
+                    } else {
+                        delete updatedTopic.marker;
+                    }
+                    return updatedTopic;
+                });
+                if (!found) {
+                    throw new Error(`未找到话题 ${topicId}`);
+                }
+                savedTopics = topics;
+                return { ...existingConfig, topics };
+            });
+
+            return {
+                success: true,
+                marker: normalizedMarker,
+                topics: savedTopics
+            };
+        } catch (error) {
+            console.error('[saveAgentTopicMarker] Error:', error);
             return { success: false, error: error.message };
         }
     });

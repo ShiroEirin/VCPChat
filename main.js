@@ -117,6 +117,7 @@ const desktopRemoteHandlers = require('./modules/ipc/desktopRemoteHandlers'); //
 const tavernHandlers = require('./modules/ipc/tavernHandlers'); // Import VCPChatTarven (advanced reply) handlers
 const { ScriptoriumAgentControlService } = require('./modules/services/scriptoriumAgentControlService');
 const { GlobalJevService } = require('./modules/services/globalJevService');
+const { createComposerDraftStore } = require('./modules/services/composerDraftStore');
 // docxHandlers 依赖链较重（mammoth/cheerio/marked/jszip 等），冷启动不加载。
 // 仅在首次真正使用文坊时（IPC 打开、V 桌面图标、Agent 调用）按需加载。
 const windowService = require('./modules/services/windowService');
@@ -364,6 +365,7 @@ let openChildWindows = [];
 let distributedServer = null; // To hold the distributed server instance
 let distributedServerStartPromise = null;
 let chatDataService = null; // Optional VCP-CDS shadow service.
+let topicArchiveStartup = Promise.resolve();
 let historyMutationQueue = null;
 let topicAdmissionHost = null;
 let topicConversationResolver = null;
@@ -374,6 +376,7 @@ let appSettingsManager = null;
 let globalJevService = null;
 let loomManager = null;
 let scriptoriumAgentControl = null;
+let scholarAgent = null;
 let networkNotesTreeCache = null; // In-memory cache for the network notes
 let cachedModels = []; // Cache for models fetched from VCP server
 const NOTES_MODULE_DIR = path.join(APP_DATA_ROOT_IN_PROJECT, 'Notemodules');
@@ -383,6 +386,8 @@ let audioEngineStopPromise = null;
 let isAudioEngineStopping = false;
 let appQuitCleanupPromise = null;
 let isFinalizingQuit = false;
+let receivedShutdownSignal = false;
+const composerDraftStore = createComposerDraftStore({ appDataRoot: APP_DATA_ROOT_IN_PROJECT });
 const MAIN_RENDERER_CRASH_WINDOW_MS = 60_000;
 const MAIN_RENDERER_STABLE_RESET_MS = 30_000;
 const MAIN_RENDERER_MAX_RECOVERIES = 3;
@@ -549,6 +554,7 @@ function startDistributedServerAfterRenderer() {
                 console.log('[Main] Distributed server is disabled in settings.');
                 return null;
             }
+            await topicArchiveStartup;
             if (isFinalizingQuit || app.isQuitting || !mainWindow || mainWindow.isDestroyed()) {
                 return null;
             }
@@ -567,8 +573,10 @@ function startDistributedServerAfterRenderer() {
                 handleFlowlockControl: desktopRemoteHandlers.handleFlowlockControl,
                 handleDesktopRemoteControl: desktopRemoteHandlers.handleDesktopRemoteControl,
                 chatDataService,
+                appDataRoot: APP_DATA_ROOT_IN_PROJECT,
                 loomManager,
                 scriptoriumAgentControl,
+                scholarAgent,
                 pluginAgentOperationService,
                 chartService,
                 gameService,
@@ -789,6 +797,24 @@ async function performQuitCleanup() {
     }
 
     appQuitCleanupPromise = (async () => {
+        try {
+            if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
+                const flushedDrafts = await Promise.race([
+                    mainWindow.webContents.executeJavaScript(
+                        'typeof window.__vcpFlushComposerDrafts === "function" ? window.__vcpFlushComposerDrafts() : null',
+                        true
+                    ),
+                    new Promise(resolve => setTimeout(() => resolve(null), 250)),
+                ]);
+                if (flushedDrafts && typeof flushedDrafts === 'object') {
+                    composerDraftStore.setSnapshot(flushedDrafts);
+                }
+            }
+        } catch (error) {
+            console.warn('[Main] Failed to flush live composer drafts before quit:', error?.message || error);
+        }
+        composerDraftStore.persistOnExitSync();
+
         await historyWatcherLeases.dispose();
         await getAgentMoodStore()?.flush().catch(() => {});
         await appFeatures.disposeAll();
@@ -1272,6 +1298,7 @@ if (!gotTheLock) {
                 // <webview> guests (side-pane browser) route their popups through modules/ipc/browserHandlers.js
                 if (contents.getType() === 'webview') return;
                 contents.setWindowOpenHandler(({ url }) => {
+                    if (contents.isOffscreen()) return { action: 'deny' };
                     if (url.startsWith('http:') || url.startsWith('https:')) {
                         shell.openExternal(url);
                         return { action: 'deny' };
@@ -1318,10 +1345,45 @@ if (!gotTheLock) {
         // settings.json 读取，因此全局设置保存后无需重启应用。
         globalThis.vcpJev = globalJevService;
         const agentConfigManager = new AgentConfigManager(AGENT_DIR);
+        const lastAgentTopicsSignature = new Map();
+        agentConfigManager.on('agent-config-updated', (agentId, config) => {
+            try {
+                if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) return;
+                const topics = Array.isArray(config?.topics) ? config.topics : [];
+                const signature = JSON.stringify(topics.map(topic => ({
+                    id: topic?.id ?? null,
+                    name: topic?.name ?? '',
+                    unread: topic?.unread === true,
+                    unreadSource: topic?.unreadSource || null,
+                    marker: topic?.marker || null,
+                    createdAt: topic?.createdAt ?? null,
+                })));
+                if (lastAgentTopicsSignature.get(agentId) === signature) return;
+                lastAgentTopicsSignature.set(agentId, signature);
+                mainWindow.webContents.send('agent-topics-changed', {
+                    itemId: agentId,
+                    itemType: 'agent',
+                    topics,
+                });
+            } catch (error) {
+                console.warn('[Main] Failed to forward agent-topics-changed:', error?.message || error);
+            }
+        });
+        const attachmentReferenceIndex = require('./modules/services/attachmentReferenceIndex');
+        const GROUP_DIR = path.join(APP_DATA_ROOT_IN_PROJECT, 'AgentGroups');
         historyMutationQueue = new HistoryMutationQueue({
             userDataDir: USER_DATA_DIR,
             onActivity: activity => {
                 if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('topic-activity-changed', activity);
+            },
+            onHistoryWritten: written => {
+                attachmentReferenceIndex.notifyTopicHistoryWritten({
+                    userDataDir: USER_DATA_DIR,
+                    appDataDir: APP_DATA_ROOT_IN_PROJECT,
+                    agentDir: AGENT_DIR,
+                    groupDir: GROUP_DIR,
+                    ...written,
+                });
             },
             fileWatcher,
             logger: console
@@ -1359,15 +1421,41 @@ if (!gotTheLock) {
             logger: console
         });
 
+        const { getArchiveFence } = require('./VCPDistributedServer/Plugin/VCPMobileSync/sync/archiveFence');
+        const { createTopicArchiveHost } = require('./modules/services/topicArchiveHost');
+        const archiveFence = getArchiveFence(APP_DATA_ROOT_IN_PROJECT);
+        configureSharedRecorder({ rootDir: path.join(APP_DATA_ROOT_IN_PROJECT, 'ModelTrajectory') });
+        const archiveGroupDir = path.join(APP_DATA_ROOT_IN_PROJECT, 'AgentGroups');
+        const archiveSingleInstance = !process.argv.includes('--allow-multiple-instances');
+        // A verified child holds the root's native CDS lock; a disabled setting does not.
+        const archiveMayMove = () => archiveSingleInstance && chatDataService?.isAvailable
+            && chatDataService.lifecycle.handshake?.topicArchiveV1 === true;
+        const archiveHost = createTopicArchiveHost({ agentDir: AGENT_DIR, groupDir: archiveGroupDir,
+            historyQueue: historyMutationQueue, agentConfigManager, admission: topicAdmissionHost.service,
+            runGroupConfigOperation: require('./Groupmodules/groupchat').runGroupConfigOperation,
+            withExclusiveSync: (scope, operation) => {
+                if (!archiveMayMove() || isFinalizingQuit || app.isQuitting) throw Object.assign(new Error('归档搬移需要独占桌面实例及兼容的 CDS 协调器'), { code: 'TOPIC_ARCHIVE_COORDINATOR_UNVERIFIED' });
+                return archiveFence.withExclusiveArchive(scope, operation);
+            },
+        });
+
         // Phase 1: VCP-CDS runs only as an optional shadow mirror. Start it in
         // the background so database reconciliation can never delay the window
         // or the existing history.json chat path.
         try {
             const cdsSettings = await appSettingsManager.readSettings();
+            const recoverArchives = async () => {
+                if (!archiveMayMove()) return;
+                try {
+                    const { failures } = await archiveHost.recoverPending();
+                    if (failures.length) console.warn('[TopicArchive] Unresolved archive intents:', failures);
+                } catch (error) { console.error('[TopicArchive] Could not scan pending operations:', error); }
+            };
             if (cdsSettings.ChatDataServiceEnabled !== false) {
                 chatDataService = new ChatDataServiceFacade({
                     appDataPath: APP_DATA_ROOT_IN_PROJECT,
                     enabled: true,
+                    requireTopicArchive: true,
                     notifyEnabled: cdsSettings.ChatDataServiceNotifyEnabled !== false,
                     tantivyEnabled: cdsSettings.ChatDataServiceTantivyEnabled !== false,
                     mobileSyncUseCentralIndex: cdsSettings.MobileSyncUseCentralIndex !== false,
@@ -1376,7 +1464,11 @@ if (!gotTheLock) {
                 // CDS health must never delay the normal Chat window. The
                 // MobileSync plugin awaits this same idempotent start promise
                 // only when a new central-sync session is opened.
-                void chatDataService.startShadowMode();
+                chatDataService.lifecycle.on('ready', () => {
+                    topicArchiveStartup = topicArchiveStartup.then(recoverArchives);
+                });
+                const starting = chatDataService.startShadowMode();
+                topicArchiveStartup = starting.then(() => undefined);
             }
         } catch (error) {
             chatDataService = null;
@@ -1699,7 +1791,7 @@ if (!gotTheLock) {
             dispose: mod => mod.dispose(),
             eager: true,
         });
-        sourceHandlers.initialize({ workspaceService: workspaceHandlers.workspaceService, ipcMain: guardIpcMain(ipcMain, sidePaneGuard('projectForge')) });
+        sourceHandlers.initialize({ workspaceService: workspaceHandlers.workspaceService, getMainWindow: () => mainWindow, ipcMain: guardIpcMain(ipcMain, sidePaneGuard('projectForge')) });
         const preloadApis = describeApis();
         // 侧栏几个领域启动时只登记通道，第一次调用才 require 并 initialize（状态见 lifecycle:get-main-snapshot 的 domains）
         domainActivator.register('terminal', {
@@ -1709,8 +1801,6 @@ if (!gotTheLock) {
             init: (mod, { ipcMain: domainIpc }) => mod.initialize({ ipcMain: domainIpc, workspaceService: workspaceHandlers.workspaceService, getMainWindow: () => mainWindow }),
             dispose: mod => mod.disposeAll(),
         });
-        // 记录器必须早于 chatHandlers.initialize：聊天请求一发出就要有记录器；查看轨迹的 IPC 才按需激活
-        configureSharedRecorder({ rootDir: path.join(APP_DATA_ROOT_IN_PROJECT, 'ModelTrajectory') });
         // 助手的长期心情（Agents/<id>/mood.json）：聊天请求经 chatHandlers 喂进来，变化广播给所有窗口（侧栏立绘和其他显示助手形象的界面）
         configureAgentMood({
             agentDir: AGENT_DIR,
@@ -1745,7 +1835,14 @@ if (!gotTheLock) {
 
         // open-rag-observer-window handler is registered once above and reuses openRagObserverWindow()
 
-        windowHandlers.initialize(mainWindow, openChildWindows);
+        windowHandlers.initialize(mainWindow, openChildWindows, {
+            getMainWindow: () => mainWindow,
+            hasActiveMainChatWork: () => Boolean(
+                topicAdmissionHost?.service?.hasActiveWork?.()
+                || groupChat.hasActiveGroupWork?.()
+                || require('./modules/ipc/gameHandlers').hasActiveGameWork?.()
+            ),
+        });
         forumHandlers.initialize({ USER_DATA_DIR }); // Initialize forum handlers
         memoHandlers.initialize({ USER_DATA_DIR }); // Initialize memo handlers
 
@@ -1767,6 +1864,12 @@ if (!gotTheLock) {
         await assistantHandlers.initialize({ SETTINGS_FILE });
         reportLauncherProgress('assistant-ready', 0.56, '小助手已经醒来');
         fileDialogHandlers.initialize(mainWindow, {
+            USER_DATA_DIR,
+            APP_DATA_ROOT_IN_PROJECT,
+            AGENT_DIR,
+            GROUP_DIR: path.join(APP_DATA_ROOT_IN_PROJECT, 'AgentGroups'),
+            historyMutationQueue,
+            topicAdmission: topicAdmissionHost?.service || null,
             getSelectionListenerStatus: assistantHandlers.getSelectionListenerStatus,
             stopSelectionListener: assistantHandlers.stopSelectionListener,
             startSelectionListener: assistantHandlers.startSelectionListener,
@@ -1803,8 +1906,24 @@ if (!gotTheLock) {
             fileWatcher, // 注入文件监控器
             agentConfigManager,
             settingsManager: appSettingsManager,
+            composerDraftStore,
             historyMutationQueue,
             topicAdmission: topicAdmissionHost.service
+        });
+        scholarAgent = require('./modules/ipc/scholarHandlers').initializeScholar({
+            appDataRoot: APP_DATA_ROOT_IN_PROJECT, getMainWindow: () => mainWindow, openChildWindows
+        });
+        require('./modules/ipc/topicLibraryHandlers').initializeTopicLibrary({
+            getMainWindow: () => mainWindow, agentDir: AGENT_DIR, groupDir: path.join(APP_DATA_ROOT_IN_PROJECT, 'AgentGroups'),
+            userAvatarFile: USER_AVATAR_FILE, openChildWindows,
+            historyQueue: historyMutationQueue, agentConfigManager, jev: globalJevService,
+            archiveHost: { move: async (...args) => {
+                const pending = topicArchiveStartup;
+                await pending;
+                if (pending !== topicArchiveStartup) await topicArchiveStartup;
+                return archiveHost.move(...args);
+            } },
+            statePath: path.join(APP_DATA_ROOT_IN_PROJECT, 'topic-library', 'outline-batch.json'),
         });
         domainActivator.register('sideChat', {
             allowSender: sidePaneGuard('sideChat'),
@@ -2191,6 +2310,21 @@ if (!gotTheLock) {
         }
     });
 
+    const handleGracefulShutdownSignal = (signal) => {
+        if (receivedShutdownSignal) return;
+        receivedShutdownSignal = true;
+        console.log(`[Main] Received ${signal}, initiating graceful quit...`);
+        app.isQuitting = true;
+        if (app.isReady()) {
+            app.quit();
+        } else {
+            try { composerDraftStore.persistOnExitSync(); } catch {}
+            process.exit(0);
+        }
+    };
+    process.on('SIGTERM', () => handleGracefulShutdownSignal('SIGTERM'));
+    process.on('SIGINT', () => handleGracefulShutdownSignal('SIGINT'));
+
     app.on('before-quit', async (event) => {
         if (isFinalizingQuit) {
             return;
@@ -2246,8 +2380,9 @@ if (!gotTheLock) {
 
         // 5. Distributed server cleanup is handled in before-quit.
 
-        // 6. Stop the dice server
+        // 6. Stop the dice server & synchronously clean temporary attachment edit sessions
         diceHandlers.stopDiceServer();
+        fileDialogHandlers.disposeAttachmentEditSessionsSync?.();
 
         // 7. Audio engine cleanup is handled in before-quit.
 

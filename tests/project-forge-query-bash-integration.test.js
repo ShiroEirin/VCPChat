@@ -51,6 +51,37 @@ test('ProjectForge Query exposes project-relative path diagnostics through the w
     const hit=await call('Query',a,{code:`return await q.read('render.js:1');`});
     assert.equal(hit.details.value,'local');
 });
+
+test('ProjectForge Query attaches mechanism summary on >1MiB skips while keeping routine searches quiet', async t => {
+    const { root, a, call } = await fixture(t);
+    await fs.writeFile(path.join(root, 'a', 'small.js'), 'const token = "FIND_ME";\n');
+    await fs.writeFile(path.join(root, 'a', 'medium.js'), `const token = "FIND_ME";\n${'m'.repeat(390 * 1024)}\n`);
+    await fs.writeFile(path.join(root, 'a', 'oversized.js'), `const token = "FIND_ME";\n${'x'.repeat(1060 * 1024)}\n`);
+
+    // 常规搜索未跳过大文件、未触顶时保持静默零噪音
+    const quietRes = await call('Query', a, {
+        code: `const hits = await q.search('FIND_ME', { glob: '{small.js,medium.js}' });
+        return { paths: hits.map(h => h.path) };`,
+    });
+    assert.deepEqual(quietRes.details.value.paths, ['medium.js', 'small.js']);
+    assert.equal(quietRes.content[0].text, JSON.stringify(quietRes.details.value));
+
+    // 跳过 >1 MiB 大文件时自动附带 [Query 机制摘要]，同时 details.value 保持纯净
+    const skipRes = await call('Query', a, {
+        code: `const files = await q.files('{*.js,nested/**/*.js}');
+        const hits = await q.search('FIND_ME');
+        return { matched: files.filter(f => f.endsWith('.js')).map(f => f.path), hits };`,
+    });
+    assert.deepEqual(skipRes.details.value.matched, ['medium.js', 'oversized.js', 'small.js']);
+    assert.deepEqual(skipRes.details.value.hits.map(h => h.path), ['medium.js', 'small.js']);
+    assert.match(skipRes.content[0].text, /\[Query 机制摘要\]/);
+    assert.match(skipRes.content[0].text, /静默跳过 >1\.00 MiB 大文件 1 次（如 oversized\.js/);
+    assert.match(skipRes.content[0].text, /CodeSearcher 系列插件/);
+
+    const pureRes = await call('Query', a, { code: 'return { ok: 1 };' });
+    assert.deepEqual(pureRes.details.value, { ok: 1 });
+    assert.equal(pureRes.content[0].text, '{"ok":1}');
+});
 test('Bash host authorization cannot be supplied by tool arguments; native exit survives routing',async t=>{
     const {root,a,call}=await fixture(t);
     await assert.rejects(call('Bash',a,{allowBash:true,executionContext:trusted,script:'touch unauthorized'}));

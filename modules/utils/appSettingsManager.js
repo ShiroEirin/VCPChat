@@ -288,6 +288,8 @@ class SettingsManager extends EventEmitter {
             userName: '用户',
             vcpServerUrl: '',
             vcpApiKey: '',
+            vcpToolKey: '',
+            vcpToolUrl: '',
             fileKey: '',
             vcpLogUrl: '',
             vcpLogKey: '',
@@ -296,6 +298,7 @@ class SettingsManager extends EventEmitter {
             gpuPreference: 'auto',
             topicSummaryModel: 'gemini-2.5-flash-preview-05-20',
             mermaidRepairModel: '',
+            enableInputOptimization: true,
             inputOptimizationModel: '',
             musicLyricsTranslateModel: '',
             desktopWidgetModel: '',
@@ -318,6 +321,7 @@ class SettingsManager extends EventEmitter {
             streamAnimationDurationMs: 500,
             streamAnimationCustomCss: '',
             uiMode: 'next',
+            showTopbarWeather: true,
             showHomeVisualBrand: true,
             showHomeVisualTagline: true,
             homeVisualTagline: '语义级打穿 AI、UI/UX、APP 与人类想象力的边界',
@@ -646,7 +650,7 @@ class SettingsManager extends EventEmitter {
         this.internalRevisions.add(internalRevision);
         if (this.internalRevisions.size > 32) this.internalRevisions.delete(this.internalRevisions.values().next().value);
 
-        this.emit('settings-updated', validated);
+        this.emit('settings-updated', validated, internalRevision);
         return true;
     }
 

@@ -981,9 +981,11 @@ test('navigation during terminal history await releases runtime without writing 
 });
 
 for (const smooth of [true, false]) {
-    test(`tool wait parks all frames and wakes on receipt (smooth=${smooth})`, async () => {
+    test(`frame parking stays immediate while the split light ignores short gaps (smooth=${smooth})`, async t => {
+        t.mock.timers.enable({ apis: ['setTimeout'] });
         const factory = await loadFactory();
-        const dom = new JSDOM('<div id="chat"><article class="message-item" data-message-id="wait"><div class="md-content"></div></article></div>', { pretendToBeVisual: true });
+        const { createMainChatSendOwner } = await import('../modules/renderer/mainChatSendOwner.js');
+        const dom = new JSDOM('<div id="chat"><article class="message-item" data-message-id="wait"><div class="md-content"></div></article></div><div class="chat-input-card"><button></button></div>', { pretendToBeVisual: true });
         const frames = new Map();
         let sequence = 0;
         dom.window.requestAnimationFrame = fn => { frames.set(++sequence, fn); return sequence; };
@@ -996,23 +998,54 @@ for (const smooth of [true, false]) {
             }
             assert.equal(frames.size, 0, 'no idle animation frame is retained');
         };
-        const projection = factory();
-        projection.attachStreamProjection(createDependencies(dom, {
+        const projection = factory({ onFrameActivityChanged: () => owner.updateFrameActivity() });
+        const dependencies = createDependencies(dom, {
             globalSettingsRef: { get: () => ({ enableSmoothStreaming: smooth }) },
             parseTail: text => text,
-        }));
+        });
+        projection.attachStreamProjection(dependencies);
+        const button = dom.window.document.querySelector('.chat-input-card > button');
+        const owner = createMainChatSendOwner({
+            button, streamProjection: projection,
+            historyRef: dependencies.currentChatHistoryRef,
+            selectedItemRef: dependencies.currentSelectedItemRef,
+            topicIdRef: dependencies.currentTopicIdRef,
+            getChatManager: () => null,
+        });
+        const isSplit = () => button.parentElement.classList.contains('has-parked-stream');
         try {
             const msg = { id: 'wait', agentId: 'visible-agent', topicId: 'visible-topic' };
             await projection.startStreamingMessage(msg);
+            owner.update();
+            assert.equal(isSplit(), false);
             projection.appendStreamChunk(msg.id, 'waiting', msg);
+            assert.equal(isSplit(), false);
             drain();
             assert.equal(projection.getDiagnostics().renderTimers, 0);
             assert.equal(projection.isMessageActive(msg.id), true);
-            projection.appendStreamChunk(msg.id, ' receipt', msg);
-            assert.equal(frames.size, 1);
+            assert.equal(projection.isStreamFrameParked(msg.id), true);
+            for (const word of [' for', ' the', ' receipt']) {
+                t.mock.timers.tick(1000);
+                assert.equal(isSplit(), false);
+                projection.appendStreamChunk(msg.id, word, msg);
+                assert.equal(frames.size, 1);
+                assert.equal(projection.isStreamFrameParked(msg.id), false);
+                drain();
+            }
+            assert.equal(dom.window.document.querySelector('.md-content').textContent, 'waiting for the receipt');
+            t.mock.timers.tick(1499);
+            owner.update(); // Other UI updates must not renew the same animation deadline.
+            assert.equal(isSplit(), false);
+            t.mock.timers.tick(1);
+            assert.equal(isSplit(), true);
+            projection.appendStreamChunk(msg.id, '!', msg);
+            assert.equal(isSplit(), false);
             drain();
-            assert.equal(dom.window.document.querySelector('.md-content').textContent, 'waiting receipt');
+            projection.discardStreamingMessage(msg.id);
+            t.mock.timers.tick(1500);
+            assert.equal(isSplit(), false);
         } finally {
+            owner.dispose();
             await projection.dispose();
             dom.window.close();
         }
