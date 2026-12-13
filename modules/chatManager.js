@@ -400,14 +400,19 @@ export const chatManager = (() => {
         }
     }
 
+    function getContextCompactionBlockReason(scope = currentCompactionScope(), { allowPendingSend = false } = {}) {
+        if (scope.itemType !== 'agent' || !scope.topicId) return '请先打开一个单聊话题';
+        if (!allowPendingSend && pendingSendContexts.has(`${scope.itemId}:${scope.topicId}`)) {
+            return '该话题正在发送消息，请稍后压缩';
+        }
+        if (streamProjection?.snapshotConversation?.(scope)?.length) return '请等待当前回复结束后再压缩';
+        return '';
+    }
+
     async function compactContext(options = {}) {
         const scope = options.scope || currentCompactionScope();
-        if (scope.itemType !== 'agent' || !scope.topicId) throw new Error('请先打开一个单聊话题');
-        if (!options.allowPendingSend && pendingSendContexts.has(`${scope.itemId}:${scope.topicId}`)) {
-            throw new Error('该话题正在发送消息，请稍后压缩');
-        }
-        const snapshots = streamProjection?.snapshotConversation?.(scope) || [];
-        if (snapshots.length) throw new Error('请等待当前回复结束后再压缩');
+        const blocked = getContextCompactionBlockReason(scope, options);
+        if (blocked) throw new Error(blocked);
         const historyRef = options.historyRef || currentChatHistoryRef;
         const selectedRef = options.selectedRef || currentSelectedItemRef;
         const topicRef = options.topicRef || currentTopicIdRef;
@@ -485,7 +490,7 @@ export const chatManager = (() => {
     // Narrow capability supplied by the owning Surface. ChatManager must not
     // discover the main-window send button through the ambient window object.
     let notifySendStateChanged = () => {};
-    let isCanvasWindowOpen = false; // State to track if the canvas window is open
+    let shouldAutoFillCanvasPlaceholder = false;
     let lastAssistantSuspendAt = 0;
     let activeHistoryLoadToken = 0;
     let historySyncGeneration = 0;
@@ -2204,6 +2209,7 @@ export const chatManager = (() => {
         }
         pendingSendContexts.add(sendSignature);
         try {
+        notifySendState();
         let effectiveAttachedFiles = attachedFiles;
         // 仅当由主输入框真实草稿发起（!request）时才展开 @{...} 路径引用，免疫渲染气泡 data-send 快捷回复注入
         if (!request && content && content.includes('@{') && globalThis.VCPSourceLinkHelper?.expandDraftBraceMentions) {
@@ -2384,7 +2390,7 @@ export const chatManager = (() => {
                 messageInput.value = '';
                 attachedFilesRef.set([]);
                 if (mainRendererFunctions.updateAttachmentPreview) mainRendererFunctions.updateAttachmentPreview();
-                if (isCanvasWindowOpen) messageInput.value = CANVAS_PLACEHOLDER;
+                if (shouldAutoFillCanvasPlaceholder) messageInput.value = CANVAS_PLACEHOLDER;
                 uiHelper.autoResizeTextarea(messageInput);
             }
         }
@@ -2752,6 +2758,7 @@ export const chatManager = (() => {
         }
         } finally {
             pendingSendContexts.delete(sendSignature);
+            notifySendState();
             await flushDeferredHistorySync(sendContext.agentId, sendContext.itemType, sendContext.topicId);
         }
     }
@@ -2999,10 +3006,13 @@ export const chatManager = (() => {
 
     function handleCanvasContentUpdate(data) {
         if (disposed) return;
-        isCanvasWindowOpen = true;
+        if (data?.autoFillPlaceholder === false) {
+            if (shouldAutoFillCanvasPlaceholder) handleCanvasWindowClosed();
+            return;
+        }
+        shouldAutoFillCanvasPlaceholder = true;
         const { messageInput } = elements;
         if (!messageInput) return;
-        // If the canvas is open and there's content, ensure the placeholder is in the input
         if (!messageInput.value.includes(CANVAS_PLACEHOLDER)) {
             // Add a space only when following non-whitespace text on the same line
             const prefix = messageInput.value.length > 0 && !/\s$/.test(messageInput.value) ? ' ' : '';
@@ -3013,7 +3023,7 @@ export const chatManager = (() => {
 
     function handleCanvasWindowClosed() {
         if (disposed) return;
-        isCanvasWindowOpen = false;
+        shouldAutoFillCanvasPlaceholder = false;
         const { messageInput } = elements;
         if (!messageInput) return;
         // Remove the placeholder while preserving user line breaks and intentional indentation
@@ -3218,6 +3228,7 @@ export const chatManager = (() => {
         loadChatHistory,
         handleSendMessage,
         compactContext,
+        getContextCompactionBlockReason,
         isContextCompacting,
         hasActiveWork,
         cancelContextCompaction,

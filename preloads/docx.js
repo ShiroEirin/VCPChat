@@ -39,6 +39,11 @@ const scriptoriumAPI = Object.freeze({
         ipcRenderer.invoke('scriptorium:svg-assets-load'),
     saveSvgAssetPacks: (packs) =>
         ipcRenderer.invoke('scriptorium:svg-assets-save', packs),
+    loadPreferences: () =>
+        ipcRenderer.invoke('scriptorium:preferences-load'),
+    savePreferences: (settings) =>
+        ipcRenderer.invoke('scriptorium:preferences-save', settings),
+    loadViewerAppearance: () => ipcRenderer.invoke('scriptorium:viewer-appearance'),
     listSystemFonts: (forceRefresh = false) => ipcRenderer.invoke('docx:fonts-list', forceRefresh),
 
     // 文脉署名头像只读取现有用户与 Agent 资料，不向文档工程写入本机路径。
@@ -65,8 +70,10 @@ const scriptoriumAPI = Object.freeze({
 
     // 原位打开的文件（modules/scriptorium）：各类文件视图按命令调用，主进程按 fileAccess 允许的范围读写。
     markdownOpenLink: (payload) => plainInvoke('scriptorium:markdown-link', payload),
+    openMarkdownInViewer: (textContent, windowTitle, theme) => ipcRenderer.invoke('display-text-content-in-viewer', textContent, windowTitle, theme),
     markdownFile: command('scriptorium:markdown-file'),
     onMarkdownEvent: (callback) => subscribe('scriptorium:markdown-event', callback),
+    library: command('scriptorium:library'),
     files: command('scriptorium:file'),
     page: command('scriptorium:page'),
     onPageChanged: (callback) => subscribe('scriptorium:page-changed', callback),
@@ -94,6 +101,16 @@ contextBridge.exposeInMainWorld('docxAPI', scriptoriumAPI);
     const hasFiles = (event) => Array.from(event.dataTransfer?.types || []).includes('Files');
     let noteElement = null;
     let noteTimer = 0;
+    let dragTimer = 0;
+    const setDragging = (active) => {
+        if (!document.body) return;
+        document.body.classList.toggle('scriptorium-file-dragging', Boolean(active));
+    };
+    const clearDragging = () => {
+        clearTimeout(dragTimer);
+        dragTimer = 0;
+        setDragging(false);
+    };
     const note = (text) => {
         if (!text || !document.body) return;
         if (!noteElement) {
@@ -111,16 +128,28 @@ contextBridge.exposeInMainWorld('docxAPI', scriptoriumAPI);
         if (!hasFiles(event)) return;
         event.preventDefault();
         event.dataTransfer.dropEffect = 'copy';
+        setDragging(true);
+        clearTimeout(dragTimer);
+        dragTimer = setTimeout(clearDragging, 250);
     }, true);
+    window.addEventListener('blur', clearDragging);
     window.addEventListener('drop', (event) => {
         if (!hasFiles(event)) return;
         event.preventDefault();
         event.stopPropagation();
+        clearDragging();
         const paths = Array.from(event.dataTransfer.files || []).map((file) => {
             try { return webUtils.getPathForFile(file); } catch (_) { return ''; }
         }).filter(Boolean);
         void ipcRenderer.invoke('scriptorium:drop', { paths })
-            .then((result) => note(result?.message))
+            .then((result) => {
+                if (result?.externalLibraryUpdated) {
+                    window.dispatchEvent(new CustomEvent('scriptorium:library-updated', {
+                        detail: result,
+                    }));
+                }
+                note(result?.message);
+            })
             .catch((error) => note(`未能打开：${error?.message || error}`));
     }, true);
 })();

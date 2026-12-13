@@ -20,30 +20,33 @@
  * that frame is the resolved value. Errors are Error objects whose `code`
  * starts with QUERY_.
  */
-const { fork } = require('node:child_process');
-const os = require('node:os');
+const { acquireQueryWorker, releaseQueryWorker, replenishWarmWorker, disposeWarmWorker, getWarmPoolStats } = require('./queryPool.cjs');
+let nextExecId = 1;
 const path = require('node:path');
+const os = require('node:os');
 const {
     truncateUtf8,
 } = require('./queryWorker.cjs');
 
-const WORKER_PATH = path.join(__dirname, 'queryWorker.cjs');
 const PRIMITIVES_PATH = path.join(__dirname, 'queryPrimitives.js');
 
 const DEFAULT_TIMEOUT_MS = 10000;
 const MAX_TIMEOUT_MS = 30000;
 const DEFAULT_MAX_HEAP_MIB = 128;
-const DEFAULT_MAX_PRIMITIVE_STEPS = 64;
+const DEFAULT_MAX_PRIMITIVE_STEPS = 256;
 const DEFAULT_MAX_OUTPUT_BYTES = 16 * 1024;
-const DEFAULT_MAX_FILE_BYTES = 256 * 1024;
-const DEFAULT_MAX_TOTAL_BYTES = 16 * 1024 * 1024;
+const DEFAULT_MAX_FILE_BYTES = 512 * 1024;
+const DEFAULT_MAX_TOTAL_BYTES = 24 * 1024 * 1024;
 const DEFAULT_MAX_SEARCH_FILE_BYTES = 1024 * 1024;
 const DEFAULT_MAX_SEARCH_BYTES = 256 * 1024 * 1024;
+const DEFAULT_MAX_SEARCH_SCAN_BYTES = 24 * 1024 * 1024;
+const DEFAULT_MAX_SEARCH_FILES = 5000;
+const DEFAULT_SEARCH_BUDGET_MS = 8000;
 const IPC_ERROR_BYTES = 8 * 1024;
 const OOM_RE = /JavaScript heap out of memory|Allocation failed|Fatal error in|Reached heap limit|OOM/i;
 
 const ALLOWED_RPC_OPS = Object.freeze([
-    'files', 'outline', 'symbols', 'graph', 'read', 'search',
+    'files', 'outline', 'symbols', 'refs', 'graph', 'read', 'search', 'history', 'diff',
 ]);
 
 /**
@@ -61,6 +64,9 @@ const LIMITS = Object.freeze({
     maxTotalBytes: DEFAULT_MAX_TOTAL_BYTES,
     maxSearchFileBytes: DEFAULT_MAX_SEARCH_FILE_BYTES,
     maxSearchBytes: DEFAULT_MAX_SEARCH_BYTES,
+    maxSearchScanBytes: DEFAULT_MAX_SEARCH_SCAN_BYTES,
+    maxSearchFiles: DEFAULT_MAX_SEARCH_FILES,
+    searchBudgetMs: DEFAULT_SEARCH_BUDGET_MS,
 });
 
 function makeQueryError(code, message, cause) {
@@ -126,7 +132,10 @@ function normalizeLimits(limits = {}, timeoutMs) {
         : (hasExplicit(limits.maxFileBytes) ? maxFileBytes : DEFAULT_MAX_SEARCH_FILE_BYTES);
     const maxSearchBytes = hasExplicit(limits.maxSearchBytes)
         ? positiveLimit(limits.maxSearchBytes, DEFAULT_MAX_SEARCH_BYTES, 1, 'limits.maxSearchBytes')
-        : (hasExplicit(limits.maxTotalBytes) ? maxTotalBytes : DEFAULT_MAX_SEARCH_BYTES);
+        : DEFAULT_MAX_SEARCH_BYTES;
+    const maxSearchScanBytes = positiveLimit(limits.maxSearchScanBytes, DEFAULT_MAX_SEARCH_SCAN_BYTES, 1, 'limits.maxSearchScanBytes');
+    const maxSearchFiles = positiveLimit(limits.maxSearchFiles, DEFAULT_MAX_SEARCH_FILES, 1, 'limits.maxSearchFiles');
+    const searchBudgetMs = positiveLimit(limits.searchBudgetMs, DEFAULT_SEARCH_BUDGET_MS, 1, 'limits.searchBudgetMs');
 
     return Object.freeze({
         timeoutMs: normalizeTimeout(timeoutMs),
@@ -138,6 +147,9 @@ function normalizeLimits(limits = {}, timeoutMs) {
         maxTotalBytes,
         maxSearchFileBytes,
         maxSearchBytes,
+        maxSearchScanBytes,
+        maxSearchFiles,
+        searchBudgetMs,
     });
 }
 
@@ -357,11 +369,23 @@ function runQuery(options = {}) {
     return new Promise((resolve, reject) => {
         let settled = false;
         let child = null;
+        let childDetach = null;
+        let canReuseWorker = false;
+        const execId = nextExecId++;
         let timer = null;
         let primitives = null;
         let primitivesDisposed = false;
         let stderrBuf = '';
         const ac = new AbortController();
+        const warnings = [];
+        const seenWarnings = new Set();
+        const recordWarning = (message) => {
+            const text = truncateUtf8(String(message == null ? '' : message).trim(), 512);
+            if (!text || seenWarnings.has(text)) return;
+            seenWarnings.add(text);
+            if (warnings.length < 20) warnings.push(text);
+            if (typeof options.onWarning === 'function') options.onWarning(text);
+        };
 
         function cleanup() {
             if (timer) {
@@ -371,10 +395,37 @@ function runQuery(options = {}) {
             if (signal) signal.removeEventListener('abort', onExternalAbort);
         }
 
+        function detachChild() {
+            const detach = childDetach;
+            childDetach = null;
+            if (detach) detach();
+        }
+
         function killChild() {
+            detachChild();
             const current = child;
             child = null;
             if (!current) return;
+            try {
+                if (current.connected) current.disconnect();
+            } catch { /* already disconnected */ }
+            try {
+                current.kill('SIGKILL');
+            } catch { /* already exited */ }
+        }
+
+        function releaseOrKillChild(meta) {
+            detachChild();
+            const current = child;
+            child = null;
+            if (!current) return;
+            if (canReuseWorker && meta && meta.reusable && !stderrBuf.trim()) {
+                releaseQueryWorker(current, {
+                    maxHeapMiB: effectiveLimits.maxHeapMiB,
+                    heapUsedBytes: meta.heapUsedBytes,
+                });
+                return;
+            }
             try {
                 if (current.connected) current.disconnect();
             } catch { /* already disconnected */ }
@@ -415,7 +466,7 @@ function runQuery(options = {}) {
             reject(bounded);
         }
 
-        function finishOk(jsonText) {
+        function finishOk(jsonText, meta) {
             if (settled) return;
             let value;
             try {
@@ -430,9 +481,12 @@ function runQuery(options = {}) {
             if (settled) return;
             settled = true;
             cleanup();
-            killChild();
+            releaseOrKillChild(meta);
             emitDiagnostics();
             void disposeOnce(primitives);
+            if (Array.isArray(options.warnings) && warnings.length) {
+                options.warnings.push(...warnings);
+            }
             resolve(value);
         }
 
@@ -451,12 +505,13 @@ function runQuery(options = {}) {
         }
 
         function sendRpcOk(id, jsonText) {
-            sendRpc({ type: 'rpc_res', id, ok: true, json: jsonText });
+            sendRpc({ type: 'rpc_res', execId, id, ok: true, json: jsonText });
         }
 
         function sendRpcError(id, message) {
             sendRpc({
                 type: 'rpc_res',
+                execId,
                 id,
                 ok: false,
                 message: truncateUtf8(message, IPC_ERROR_BYTES),
@@ -465,6 +520,7 @@ function runQuery(options = {}) {
 
         async function handleWorkerMessage(message) {
             if (settled || !message || typeof message !== 'object') return;
+            if (message.execId !== undefined && message.execId !== execId) return;
 
             if (message.type === 'result') {
                 if (message.ok === true) {
@@ -475,7 +531,10 @@ function runQuery(options = {}) {
                         );
                         return;
                     }
-                    finishOk(message.json);
+                    finishOk(message.json, {
+                        reusable: message.reusable === true,
+                        heapUsedBytes: message.heapUsedBytes,
+                    });
                     return;
                 }
                 const code = typeof message.code === 'string' && /^QUERY_[A-Z0-9_]+$/.test(message.code)
@@ -546,14 +605,14 @@ function runQuery(options = {}) {
         function spawnWorker() {
             if (settled) return;
             try {
-                child = fork(WORKER_PATH, [], {
-                    execPath: process.execPath,
-                    execArgv: [`--max-old-space-size=${effectiveLimits.maxHeapMiB}`],
-                    cwd: os.tmpdir(),
+                const spec = {
+                    maxHeapMiB: effectiveLimits.maxHeapMiB,
                     env: buildWorkerEnv(),
-                    silent: true,
-                    windowsHide: true,
-                });
+                    allowPrewarm: options.allowPrewarm !== false,
+                };
+                canReuseWorker = Boolean(spec.allowPrewarm && spec.maxHeapMiB === DEFAULT_MAX_HEAP_MIB);
+                child = acquireQueryWorker(spec);
+                if (canReuseWorker) replenishWarmWorker({ ...spec, targetSlots: 1 });
             } catch (error) {
                 finishError(
                     makeQueryError('QUERY_SPAWN_ERROR', error && error.message || String(error), error),
@@ -563,22 +622,17 @@ function runQuery(options = {}) {
             }
 
             const current = child;
-            if (current.stdout) current.stdout.resume();
-            if (current.stderr) {
-                current.stderr.on('data', (chunk) => {
-                    if (stderrBuf.length >= 8192) return;
-                    stderrBuf += chunk.toString('utf8').slice(0, 8192 - stderrBuf.length);
-                });
-            }
-
-            current.on('error', (error) => {
+            const onStderrData = (chunk) => {
+                if (stderrBuf.length >= 8192) return;
+                stderrBuf += chunk.toString('utf8').slice(0, 8192 - stderrBuf.length);
+            };
+            const onChildError = (error) => {
                 finishError(
                     makeQueryError('QUERY_WORKER_ERROR', error && error.message || String(error), error),
                     'QUERY_WORKER_ERROR',
                 );
-            });
-
-            current.on('exit', (exitCode, exitSignal) => {
+            };
+            const onChildExit = (exitCode, exitSignal) => {
                 if (settled) return;
                 if (OOM_RE.test(stderrBuf)) {
                     finishError(
@@ -600,9 +654,8 @@ function runQuery(options = {}) {
                     ),
                     'QUERY_WORKER_EXITED',
                 );
-            });
-
-            current.on('message', (message) => {
+            };
+            const onChildMessage = (message) => {
                 Promise.resolve(handleWorkerMessage(message)).catch((error) => {
                     if (!settled) {
                         finishError(
@@ -611,14 +664,28 @@ function runQuery(options = {}) {
                         );
                     }
                 });
-            });
+            };
+
+            if (current.stdout) current.stdout.resume();
+            if (current.stderr) current.stderr.on('data', onStderrData);
+            current.on('error', onChildError);
+            current.on('exit', onChildExit);
+            current.on('message', onChildMessage);
+            childDetach = () => {
+                if (current.stderr) current.stderr.removeListener('data', onStderrData);
+                current.removeListener('error', onChildError);
+                current.removeListener('exit', onChildExit);
+                current.removeListener('message', onChildMessage);
+            };
 
             try {
                 current.send({
                     type: 'exec',
+                    execId,
                     code,
                     maxPrimitiveSteps: effectiveLimits.maxPrimitiveSteps,
                     maxOutputBytes: effectiveLimits.maxOutputBytes,
+                    reusable: canReuseWorker,
                 }, (error) => {
                     if (error) {
                         finishError(
@@ -652,12 +719,26 @@ function runQuery(options = {}) {
 
         const initPromise = Promise.resolve().then(() => {
             const createPrimitives = loadCreatePrimitives();
+            const rawMaxSearchFiles = options.limits && typeof options.limits === 'object'
+                ? options.limits.maxSearchFiles
+                : undefined;
+            const hasExplicitMaxSearchFiles = rawMaxSearchFiles !== undefined
+                && rawMaxSearchFiles !== null
+                && rawMaxSearchFiles !== '';
+            const primitiveLimits = hasExplicitMaxSearchFiles
+                ? effectiveLimits
+                : Object.freeze({ ...effectiveLimits, maxSearchFiles: undefined });
             return createPrimitives({
                 root,
                 indexer,
                 signal: ac.signal,
-                limits: effectiveLimits,
+                limits: primitiveLimits,
                 cacheScan: true,
+                graphCache: options.graphCache,
+                ledgerProvider: options.ledgerProvider,
+                refsProvider: options.refsProvider,
+                onWarning: recordWarning,
+                deadlineAt: Date.now() + effectiveLimits.timeoutMs,
             });
         });
 
@@ -695,4 +776,6 @@ module.exports = {
     normalizeLimits,
     ALLOWED_RPC_OPS,
     normalizeGraphSnapshot,
+    disposeWarmWorker,
+    getWarmPoolStats,
 };

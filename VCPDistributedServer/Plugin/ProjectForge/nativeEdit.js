@@ -125,10 +125,19 @@ function symbolBody(step) {
     throw new Error(`步骤${step.step} range “${step.range}” 无效，可用 full 或 body`);
 }
 
-function commonStepFields(step, drift) {
+function parseNonNegativeInt(raw, label) {
+    const n = A.num(raw, label);
+    if (n === undefined) return undefined;
+    if (!Number.isInteger(n) || n < 0) throw new Error(`${label} 必须是非负整数：${raw}`);
+    return n;
+}
+
+function commonStepFields(step, defaultDrift) {
     const out = { step: step.step };
     if (step.reason !== undefined && textValue(step.reason) !== '') out.reason = textValue(step.reason);
-    if (drift !== undefined) out.drift = drift;
+    const stepDrift = parseNonNegativeInt(step.drift, `步骤${step.step} drift`);
+    if (stepDrift !== undefined) out.drift = stepDrift;
+    else if (defaultDrift !== undefined) out.drift = defaultDrift;
     if (step.expect !== undefined && textValue(step.expect) !== '' && step.op !== 'target') out.expect = textValue(step.expect);
     return out;
 }
@@ -140,7 +149,7 @@ function nativeStep(step, drift) {
     const hasSymbol = step.symbol !== undefined && textValue(step.symbol).trim() !== '';
 
     if (op === 'target') {
-        if (hasSymbol) throw new Error(`步骤${step.step} op=target 不能与 symbol 同时使用；请改用 op=symbol 或去掉 symbol。`);
+        if (step.symbol !== undefined && !hasSymbol) throw new Error(`步骤${step.step} symbol 不能为空。`);
         const target = textValue(step.target);
         if (!target) throw new Error(`步骤${step.step} target 不能为空。`);
         const hasContent = step.content !== undefined;
@@ -151,6 +160,7 @@ function nativeStep(step, drift) {
         return {
             ...base,
             op: 'target',
+            ...(hasSymbol ? { symbol: textValue(step.symbol).trim() } : {}),
             target,
             replace: hasContent ? textValue(step.content) : hasReplace ? textValue(step.replace) : '',
             ...targetPick(step.pick, step.step),
@@ -161,6 +171,9 @@ function nativeStep(step, drift) {
     if (op === 'symbol' || (hasSymbol && (op === 'replace' || op === 'delete'))) {
         if (!hasSymbol) throw new Error(`步骤${step.step} op=symbol 需要 symbol（符号名或限定名）。`);
         if (op !== 'delete' && step.content === undefined) {
+            if (step.replace !== undefined) {
+                throw new Error(`步骤${step.step} 按符号替换需要 content（完整符号代码），检测到传入了 replace 但缺少 target，本次未执行写入：若需在该符号窗口内做局部替换，请补充 target（原代码片段）；若需重写整符号请改传 content；删除请用 op=delete。`);
+            }
             throw new Error(`步骤${step.step} 按符号替换需要 content（新的完整代码块）；删除请用 op=delete。`);
         }
         const next = {
@@ -212,19 +225,41 @@ function buildEditRequest(context, args) {
     const reason = requiredText(ctx.reason, 'reason');
     const lower = A.lowerKeys(args || {});
 
-    // 与旧 ProjectForgeService 一致：仅平铺单步时才把 file#symbol 注入 symbol；
-    // 编号串保持原样，避免未编号 symbol 被 parseEditSteps 当成步骤 1。
     const split = SR.splitPathSymbol(requiredText(ctx.filePath, 'filePath'));
     const filePath = requiredText(split.path, 'filePath');
-    const stepArgs = split.symbol && A.pick(lower, 'symbol') === undefined && !A.hasNumberedSteps(lower)
-        ? { ...lower, symbol: split.symbol }
-        : lower;
+    const explicitSymbol = lower.symbol !== undefined ? String(lower.symbol).trim() : undefined;
+    if (split.symbol && explicitSymbol && split.symbol !== explicitSymbol) {
+        throw new Error(`EditCode 的 path#符号（${split.symbol}）与 symbol 参数（${explicitSymbol}）不一致，本次未执行写入；请统一符号名称或只保留其一。`);
+    }
+    const hasMultiContainer = lower.edits !== undefined || A.hasNumberedSteps(lower);
+    const isPureScopeSymbol = hasMultiContainer && explicitSymbol !== undefined
+        && Object.keys(lower).every(k => k === 'symbol' || !A.isFlatStepField(k));
+    let stepArgs = lower;
+    let inheritedWindowSymbol = null;
+    if (!hasMultiContainer) {
+        if (split.symbol && lower.symbol === undefined) stepArgs = { ...lower, symbol: split.symbol };
+    } else if (isPureScopeSymbol) {
+        const rest = { ...lower };
+        delete rest.symbol;
+        stepArgs = rest;
+        inheritedWindowSymbol = explicitSymbol || split.symbol || null;
+    } else {
+        inheritedWindowSymbol = split.symbol || null;
+    }
 
     const steps = A.parseEditSteps(stepArgs);
-    const driftValue = A.num(A.pick(lower, 'drift'), 'drift');
-    const drift = Number.isInteger(driftValue) ? driftValue : undefined;
-    if (drift !== undefined && drift < 0) throw new Error(`native EditCode 的 drift 必须是非负整数：${drift}`);
+    if (inheritedWindowSymbol) {
+        for (const step of steps) {
+            if (step.op === 'target' && step.symbol === undefined) {
+                step.symbol = inheritedWindowSymbol;
+            }
+        }
+    }
+    const drift = parseNonNegativeInt(A.pick(lower, 'drift'), 'native EditCode 的 drift');
     const mode = A.str(lower, 'mode').toLowerCase();
+    if (mode && mode !== 'atomic' && mode !== 'besteffort') {
+        throw new Error(`EditCode 的 mode 无效：“${lower.mode}”，本次未执行写入；可选值为 atomic（默认）或 bestEffort。`);
+    }
     const expectedHash = expectedHashOf(lower);
     const params = {
         operationId,
@@ -242,6 +277,72 @@ function buildEditRequest(context, args) {
     }
     if (ctx.todo !== undefined && ctx.todo !== null) params.todo = ctx.todo;
     return { method: 'edit.execute', params };
+}
+
+function buildBatchEditRequest(meta, rawArgs) {
+    const args = A.lowerKeys(rawArgs);
+    const conflicts = Object.keys(args).filter(field =>
+        ['path', 'file', 'filepath', 'edits', 'steps', 'expectedhash', 'sourcehash'].includes(field)
+        || A.isFlatStepField(field)
+        || A.isNumberedStepField(field)
+    );
+    if (conflicts.length) {
+        throw new Error(`EditCode files 不能与顶层单文件编辑参数（${conflicts.join(', ')}）混用，本次未执行写入；请将文件路径与修改步骤放入各 files[i] 项内（顶层可传 projectId、reason、todo、mode=atomic、drift、revertOnSyntaxError）。`);
+    }
+    const topMode = A.str(args, 'mode').toLowerCase();
+    if (topMode && topMode !== 'atomic') {
+        throw new Error(`EditCode 跨文件 files 事务固定采用 atomic 全或无原子提交（收到顶层 mode=“${args.mode}”），本次未执行写入；请使用默认 mode=atomic 或省略 mode。`);
+    }
+    const topDrift = parseNonNegativeInt(args.drift, 'native EditCode 的 drift');
+    const defaultRejectSyntax = args.revertonsyntaxerror !== undefined
+        ? A.bool(args.revertonsyntaxerror, true)
+        : true;
+    const entries = A.json(args.files, 'files');
+    if (!Array.isArray(entries) || entries.length < 1 || entries.length > 200) {
+        throw new Error('EditCode files 必须是含 1–200 项的数组。');
+    }
+    const operationId = operationIdOf(meta.operationId);
+    const projectId = requiredText(meta.projectId, 'projectId');
+    const reason = requiredText(meta.reason, 'reason');
+    const files = entries.map((entry, index) => {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+            throw new Error(`files[${index}] 必须是对象。`);
+        }
+        const fields = A.lowerKeys(entry);
+        const hasOnlyScopeSymbol = Object.hasOwn(fields, 'edits') && Object.hasOwn(fields, 'symbol')
+            && Object.keys(fields).every(k => k === 'symbol' || !A.isFlatStepField(k));
+        const mixedEntryKeys = [
+            ...(Object.hasOwn(fields, 'steps') ? ['steps'] : []),
+            ...Object.keys(fields).filter(k => A.isNumberedStepField(k)),
+            ...(Object.hasOwn(fields, 'edits') && !hasOnlyScopeSymbol ? Object.keys(fields).filter(k => A.isFlatStepField(k)) : []),
+        ];
+        if (mixedEntryKeys.length) {
+            throw new Error(`files[${index}] 只接受 edits 数组或平铺单步字段，不能混用（检测到 ${mixedEntryKeys.join(', ')}），本次未执行写入。`);
+        }
+        const entryMode = A.str(fields, 'mode').toLowerCase();
+        if (entryMode && entryMode !== 'atomic') {
+            throw new Error(`files[${index}] 在跨文件原子事务中不支持 mode=“${fields.mode}”，本次未执行写入；跨文件事务固定为 atomic 全或无模式。`);
+        }
+        if (fields.edits !== undefined) {
+            const edits = A.json(fields.edits, 'edits');
+            if (!Array.isArray(edits) || edits.some(edit => !edit || typeof edit !== 'object' || Array.isArray(edit))) {
+                throw new Error(`files[${index}].edits 必须是编辑对象数组。`);
+            }
+        }
+        const path = requiredText(A.pick(fields, 'path', 'file', 'filePath'), `files[${index}].path`);
+        const effectiveFields = (fields.drift === undefined && topDrift !== undefined)
+            ? { ...fields, drift: topDrift }
+            : fields;
+        const { params } = buildEditRequest({ operationId, projectId, reason, filePath: path }, effectiveFields);
+        meta.checkWritable?.(params.filePath);
+        return { filePath: params.filePath, steps: params.steps,
+            rejectNewSyntax: fields.revertonsyntaxerror !== undefined
+                ? A.bool(fields.revertonsyntaxerror, defaultRejectSyntax)
+                : defaultRejectSyntax,
+            ...(params.expectedHash ? { expectedHash: params.expectedHash } : {}) };
+    });
+    return { method: 'edit.execute', params: { operationId, projectId, reason,
+        ...(meta.maid ? { maid: meta.maid } : {}), ...(meta.todo !== undefined ? { todo: meta.todo } : {}), files } };
 }
 
 function buildResolveRequest(args, operationId) {
@@ -389,7 +490,7 @@ function renderPlanningRejected(result, context) {
             ? { ...error, message: `未找到符号 \`${step.symbol}\`（原生快照 outline 无此定义）` } : error);
     }).join('\n')}`);
     if (ambiguities.length) lines.push(renderAmbiguities(ambiguities, ticketId, context.steps));
-    if (!errors.length && !ambiguities.length) lines.push('- 原生规划未产生可执行步骤。');
+    if (!errors.length && !ambiguities.length) lines.push(`- ${result.message || '原生规划未产生可执行步骤。'}`);
     if (outcome.status === 'error') {
         lines.push('- 未被接受的步骤不会写入：atomic 模式整串不写，bestEffort 模式仅跳过失败步骤；修正后可重发。');
     }
@@ -400,6 +501,7 @@ function renderSyntaxRejected(result, context) {
     const review = renderReview(result.review);
     return [
         resultHeader('❌ 编辑会引入语法错误，已拒绝写入', result.filePath || context.filePath, result.operationId || context.operationId, context.projectId, context.reason, context.maid),
+        result.message ? `- ${result.message}` : '',
         review || '- 代码审查：（未回传）',
     ].filter(Boolean).join('\n');
 }
@@ -417,6 +519,27 @@ function renderEditResult(result, context = {}) {
     const reason = context.reason || '';
     const maid = context.maid ? String(context.maid) : null;
     const baseDetails = { command, projectId, filePath, reason, maid };
+
+    if (Array.isArray(result.files) && (['ok', 'unchanged'].includes(result.status) || result.state === 'committed')) {
+        const operationId = result.operationId || context.operationId || null;
+        const batchId = result.batchId ?? null;
+        const nodeIds = result.nodeIds || [];
+        const review = result.review || null;
+        const unchanged = result.status === 'unchanged';
+        const lines = [resultHeader(unchanged ? 'ℹ️ 批量编辑无变化，未写入' : '✅ 批量编辑已写入', '',
+            operationId, projectId, reason, maid)];
+        if (batchId !== null) lines.push(`- 批次坐标：\`@${projectId} · b${batchId}\``);
+        result.files.forEach((file, i) => {
+            const nodeId = file.nodeId ?? nodeIds[i];
+            const stats = review?.lineCounts?.[file.filePath];
+            const added = file.added ?? stats?.added ?? '?';
+            const removed = file.removed ?? stats?.removed ?? '?';
+            lines.push(`- \`${file.filePath}\` · ${nodeId == null ? '—' : `n${nodeId}`} · +${added}/-${removed}`);
+        });
+        if (review?.unsupported?.length) lines.push(`- ⚠️ 语法检查不支持这些文件：${review.unsupported.map(path => `\`${path}\``).join('、')}`);
+        return { status: 'success', result: lines.join('\n'), details: { ...baseDetails, operationId,
+            status: unchanged ? 'unchanged' : 'ok', batchId, nodeIds, files: result.files, review } };
+    }
 
     if (result.status === 'ok' || result.state === 'committed') {
         const details = {
@@ -459,7 +582,7 @@ function renderEditResult(result, context = {}) {
             operationId: result.operationId || outcome.operationId || context.operationId || null,
             ticketId,
             sourceHash: outcome.sourceHash || result.sourceHash || null,
-            errors: outcome.errors || [],
+            errors: outcome.errors || (result.message ? [{ message: result.message }] : []),
             ambiguities: outcome.ambiguities || [],
         };
         return { status: 'success', result: renderPlanningRejected(result, { ...context, projectId, filePath, reason, maid }), details };
@@ -469,6 +592,8 @@ function renderEditResult(result, context = {}) {
         const details = {
             ...baseDetails,
             status: 'rejected',
+            ...(result.message ? { message: result.message } : {}),
+            ...(result.line ? { line: result.line } : {}),
             operationId: result.operationId || context.operationId || null,
             review: result.review || null,
         };
@@ -478,4 +603,4 @@ function renderEditResult(result, context = {}) {
     throw new Error(`未识别的原生编辑结果状态：${result.state || result.status || '(empty)'}`);
 }
 
-module.exports = { buildEditRequest, buildResolveRequest, renderEditResult };
+module.exports = { buildEditRequest, buildBatchEditRequest, buildResolveRequest, renderEditResult };

@@ -1297,6 +1297,8 @@ if (!gotTheLock) {
                 if (contents.isDestroyed() || !BrowserWindow.fromWebContents(contents)) return;
                 // <webview> guests (side-pane browser) route their popups through modules/ipc/browserHandlers.js
                 if (contents.getType() === 'webview') return;
+                // 侧栏浏览器放行的 OAuth 子窗由 browserHandlers 锁定弹窗策略，这里不得覆盖成 openExternal / allow
+                if (browserHandlers.isSideBrowserPopupContents(contents)) return;
                 contents.setWindowOpenHandler(({ url }) => {
                     if (contents.isOffscreen()) return { action: 'deny' };
                     if (url.startsWith('http:') || url.startsWith('https:')) {
@@ -1911,7 +1913,10 @@ if (!gotTheLock) {
             topicAdmission: topicAdmissionHost.service
         });
         scholarAgent = require('./modules/ipc/scholarHandlers').initializeScholar({
-            appDataRoot: APP_DATA_ROOT_IN_PROJECT, getMainWindow: () => mainWindow, openChildWindows
+            listAgents: () => agentHandlers.getAgentsInternal({ AGENT_DIR }),
+            readAgent: id => agentConfigManager.readAgentConfig(id),
+            appDataRoot: APP_DATA_ROOT_IN_PROJECT, getMainWindow: () => mainWindow, openChildWindows,
+            readSettings: () => appSettingsManager.readSettings()
         });
         require('./modules/ipc/topicLibraryHandlers').initializeTopicLibrary({
             getMainWindow: () => mainWindow, agentDir: AGENT_DIR, groupDir: path.join(APP_DATA_ROOT_IN_PROJECT, 'AgentGroups'),
