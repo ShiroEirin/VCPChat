@@ -370,6 +370,9 @@ class SettingsManager extends EventEmitter {
             chatDiaryFontCustom: '',
             chatToolFontPreset: 'system',
             chatToolFontCustom: '',
+            terminalFontSize: 13,
+            terminalColorScheme: 'follow',
+            terminalPromptLine: false,
             enableUserChatBubbleUi: true,
             showUserMetaInChatBubbleUi: true,
             enableTurnNavigator: true,
@@ -402,6 +405,7 @@ class SettingsManager extends EventEmitter {
             enableDistributedServerLogs: false,
             enableVcpToolInjection: false,
             enableThoughtChainInjection: false,
+            enableDesktopTaskNotification: false,
             ragOverlaySettings: {
                 enabled: true,
                 passThrough: true,

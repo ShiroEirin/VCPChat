@@ -80,6 +80,43 @@ export const chatManager = (() => {
         }
     }
 
+    // 发出去的草稿留一份（原样的文字和附件对象），按停止撤回时放回输入框。
+    // 只留最近几条：撤回只针对刚发出的、或还在排队没入场的消息。
+    const SENT_DRAFT_LIMIT = 20;
+    const sentDrafts = new Map();
+    function rememberSentDraft(messageId, draft) {
+        if (!messageId) return;
+        sentDrafts.delete(messageId);
+        sentDrafts.set(messageId, { ...draft, sentAt: Date.now() });
+        while (sentDrafts.size > SENT_DRAFT_LIMIT) sentDrafts.delete(sentDrafts.keys().next().value);
+    }
+    function getSentDraft(messageId) {
+        return sentDrafts.get(messageId) || null;
+    }
+    // 把撤回的消息放回输入框：没有草稿留底的，用消息里的文字。输入框里已经写了新的，放回的接在前面，两段都不丢。
+    function restoreSentDrafts(messages) {
+        const { messageInput } = elements;
+        if (!messageInput || !Array.isArray(messages) || messages.length === 0) return false;
+        const texts = [];
+        const files = [];
+        for (const message of messages) {
+            const draft = sentDrafts.get(message?.id);
+            sentDrafts.delete(message?.id);
+            const text = draft ? draft.content : (typeof message?.content === 'string' ? message.content : '');
+            if (text) texts.push(text);
+            if (draft?.attachedFiles?.length) files.push(...draft.attachedFiles);
+        }
+        if (!texts.length && !files.length) return false;
+        const current = messageInput.value;
+        messageInput.value = [...texts, ...(current ? [current] : [])].join('\n\n');
+        if (files.length) attachedFilesRef.set([...files, ...(attachedFilesRef.get() || [])]);
+        mainRendererFunctions.updateAttachmentPreview?.();
+        uiHelper.autoResizeTextarea(messageInput);
+        messageInput.dispatchEvent?.(new Event('input', { bubbles: true }));
+        messageInput.focus?.();
+        return true;
+    }
+
     function cancelStreamAdmissionRelay(messageId) {
         const checking = streamBoundaryChecks.get(messageId);
         const intent = streamCompactionRequests.get(messageId);
@@ -2320,6 +2357,7 @@ export const chatManager = (() => {
                 if (!accepted?.success) {
                     throw new Error(accepted?.error || accepted?.code || '消息暂挂失败');
                 }
+                if (!request) rememberSentDraft(userMessage.id, { content: rawInputSnapshot, attachedFiles: [...attachedFiles] });
                 if (isSendContextCurrent() && input.value === rawInputSnapshot
                     && (request || attachedFilesRef.get() === attachedFiles)) {
                     if (!request) {
@@ -2441,6 +2479,28 @@ export const chatManager = (() => {
         let releaseStreamConsumerRoute = null;
         let settleOwnedStreamOperation = null;
         let ownedStreamSettled = false;
+        const triggerDesktopNotify = (opts = {}) => {
+            if (isSideConversation || sendContext.itemType === 'group' || typeof electronAPI?.desktopTaskNotify !== 'function') {
+                return;
+            }
+            const notifyContext = opts.context || sendContext;
+            const activeSelected = currentSelectedItemRef.get();
+            const isActiveTopic = Boolean(
+                activeSelected?.id
+                && notifyContext?.agentId === activeSelected.id
+                && notifyContext?.topicId === currentTopicIdRef.get()
+            );
+            import('./renderer/desktopTaskNotificationNotifier.js')
+                .then(m => m.notifyDesktopTaskOutcome({
+                    api: electronAPI,
+                    messageId: thinkingMessage.id,
+                    context: notifyContext,
+                    isActiveTopic,
+                    selectedItem: activeSelected,
+                    ...opts,
+                }))
+                .catch(() => {});
+        };
         const ownedStreamTerminal = request?.awaitTerminal
             ? new Promise(resolve => { settleOwnedStreamOperation = resolve; })
             : null;
@@ -2666,6 +2726,7 @@ export const chatManager = (() => {
                 if (response.error) {
                     await removeThinkingFromSource();
                     settleOwnedStreamOperation?.({ event: { type: 'failed', outcome: { transport: { error: response.error } } } });
+                    triggerDesktopNotify({ status: 'failed', context: responseContext, error: response.error, isActiveTopic: Boolean(isForActiveChat) });
                     if (isForActiveChat && renderTarget) {
                         renderTarget.renderMessage({ role: 'system', notice: 'error', content: `VCP错误: ${response.error}`, timestamp: Date.now() });
                     }
@@ -2715,9 +2776,17 @@ export const chatManager = (() => {
                     settleOwnedStreamOperation?.({ event: persistenceError
                         ? { type: 'failed', outcome: { persistence: { error: persistenceError } } }
                         : { type: 'completed' } });
+                    triggerDesktopNotify({
+                        status: persistenceError ? 'failed' : 'completed',
+                        context: responseContext,
+                        content: assistantMessageContent,
+                        error: persistenceError,
+                        isActiveTopic: Boolean(isForActiveChat),
+                    });
                 } else {
                     await removeThinkingFromSource();
                     settleOwnedStreamOperation?.({ event: { type: 'failed', outcome: { transport: { error: 'Unknown response format' } } } });
+                    triggerDesktopNotify({ status: 'failed', context: responseContext, error: 'VCP 返回了未知格式的响应。', isActiveTopic: Boolean(isForActiveChat) });
                     if (isForActiveChat && renderTarget) {
                         renderTarget.renderMessage({ role: 'system', notice: 'error', content: 'VCP 返回了未知格式的响应。', timestamp: Date.now() });
                     }
@@ -2727,6 +2796,7 @@ export const chatManager = (() => {
                     console.error("Streaming setup failed in main process:", vcpResponse.error);
                     await removeThinkingFromSource();
                     settleOwnedStreamOperation?.({ event: { type: 'failed', outcome: { transport: { error: vcpResponse.error } } } });
+                    triggerDesktopNotify({ status: 'failed', context: sendContext, error: vcpResponse.error || '请求流式回复失败' });
                     if (isSendContextCurrent() && renderTarget) {
                         renderTarget.renderMessage({ role: 'system', notice: 'error', content: `请求流式回复失败: ${vcpResponse.error || '未知错误'}`, timestamp: Date.now() });
                     }
@@ -2735,6 +2805,7 @@ export const chatManager = (() => {
                     console.warn("Expected streaming to start, but main process returned non-streaming or error:", vcpResponse);
                     await removeThinkingFromSource();
                     settleOwnedStreamOperation?.({ event: { type: 'failed', outcome: { transport: { error: 'Expected streaming to start' } } } });
+                    triggerDesktopNotify({ status: 'failed', context: sendContext, error: '请求流式回复失败，收到非流式响应或错误。' });
                     if (isSendContextCurrent() && renderTarget) {
                         renderTarget.renderMessage({ role: 'system', notice: 'error', content: '请求流式回复失败，收到非流式响应或错误。', timestamp: Date.now() });
                     }
@@ -2749,6 +2820,9 @@ export const chatManager = (() => {
         } catch (error) {
             console.error('发送消息或处理VCP响应时出错', error);
             settleOwnedStreamOperation?.({ event: { type: 'failed', outcome: { transport: { error } } } });
+            if (error?.name !== 'AbortError' && !request?.signal?.aborted) {
+                triggerDesktopNotify({ status: 'failed', context: sendContext, error });
+            }
             await removeThinkingFromSource();
             // 上面已经在对话里报过的错误（shownInChat）只是继续往调用方抛，不再补一条“错误: …”
             if (isSendContextCurrent() && renderTarget && !error?.shownInChat) {
@@ -3238,6 +3312,8 @@ export const chatManager = (() => {
         prepareStreamCompressionReady,
         hasStreamAdmissionRelay,
         cancelStreamAdmissionRelay,
+        getSentDraft,
+        restoreSentDrafts,
         finishStreamAdmissionRelay,
         finishStreamContextCompaction,
         abandonStreamContextCompaction,

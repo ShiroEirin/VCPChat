@@ -72,6 +72,7 @@ const mainChatSettingsOwner = createMainChatSettingsOwner({ initial: {
     enableRegenerateConfirmation: true, // 重新回复确认机制开关
     flowlockContinueDelay: 5, // 心流锁续写延迟（秒）
     enableThoughtChainInjection: false, // 元思考注入上下文开关
+    enableDesktopTaskNotification: false, // 后台完成单聊回复时发送系统桌面通知
     fileKey: '',
     enableWideChatLayout: false,
     chatHeaderStyle: 'classic',
@@ -444,6 +445,11 @@ const mainChatSendOwner = createMainChatSendOwner({
     notify: (message, type) => uiHelperFunctions?.showToastNotification?.(message, type),
     isGroupQueueActive: (groupId, topicId) => activeGroupQueueScopes.has(toGroupQueueScopeKey(groupId, topicId)),
     clearGroupQueueActive: (groupId, topicId) => activeGroupQueueScopes.delete(toGroupQueueScopeKey(groupId, topicId)),
+    // 发出后多久内按停止算“发错了”，连同提问一起撤回、放回输入框
+    getRetractWindowMs: () => {
+        const seconds = Number(mainChatSettingsOwner.get()?.stopRetractSeconds);
+        return Number.isFinite(seconds) && seconds >= 0 ? seconds * 1000 : 3000;
+    },
 });
 const mainChatSettingsPresentationOwner = createMainChatSettingsPresentationOwner({
     documentRef: document,
@@ -1099,6 +1105,17 @@ mainChatSettingsPresentationOwner.configureStartup({
             readOutline: (...args) => chatAPI.getTopicOutline(...args),
             releaseFollow: () => uiHelperFunctions.releaseChatScrollFollow?.(),
             onJumpUnavailable: () => uiHelperFunctions.showToastNotification('目标楼层尚未就绪或已变更，请稍后重试。', 'info'),
+            onJump: ({ id, assistantIds }) => {
+                const selected = currentSelectedItemRef.get();
+                if (selected?.type !== 'agent') return;
+                const topicId = currentTopicIdRef.get();
+                const conversationKey = selected.id && topicId ? `${selected.id}__${topicId}` : '';
+                window.VCPContributions?.commands?.execute?.('sidepane.sync-trajectory-turn', {
+                    userMessageId: id,
+                    assistantIds,
+                    conversationKey,
+                });
+            },
         });
         conversationTurnNavigator.mount();
     };
@@ -1257,6 +1274,11 @@ mainChatSettingsPresentationOwner.configureStartup({
         acceptStreamEvent: eventData => {
             // 侧栏说话状态必须先于当前会话路由更新，后台 Agent/群聊也能保持可见。
             window.itemListManager?.consumeStreamActivityEvent?.(eventData);
+            try {
+                composerContextPressureController?.acceptPressureEvent(eventData);
+            } catch (error) {
+                console.warn('[ContextPressure] 更新读数失败', error);
+            }
             return mainChatAdapter?.acceptStreamEvent(eventData) === true;
         },
         consumeNonStreamingEvent: eventData => nonStreamingEventConsumer?.consume(eventData),
